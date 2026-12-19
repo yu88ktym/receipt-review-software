@@ -42,6 +42,7 @@ class TabList(QWidget):
         self._page_items: list[ImageMeta] = []
         self._total = 0
         self._num_pages = 1
+        self._loaded = False
         self._filters: dict = {}
         self._tile_mode = False
         self._child_to_parent: dict[str, str] = {}
@@ -182,6 +183,7 @@ class TabList(QWidget):
         self._page = page
         self._page_items = result.items
         self._total = result.total
+        self._loaded = True
         self._num_pages = result.num_pages
         self._populate()
 
@@ -264,6 +266,10 @@ class TabList(QWidget):
             self._load_page(self._page + 1)
 
     def _update_pager(self) -> None:
-        self.page_label.setText(f"ページ {self._page} / {self._num_pages}（全 {self._total} 件）")
+        if not self._loaded:
+            # 未接続・取得前を「0件」と区別する
+            self.page_label.setText("未取得")
+        else:
+            self.page_label.setText(f"ページ {self._page} / {self._num_pages}（全 {self._total} 件）")
         self.prev_btn.setEnabled(self._page > 1)
         self.next_btn.setEnabled(self._page < self._num_pages)

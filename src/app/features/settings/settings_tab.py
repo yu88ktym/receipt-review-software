@@ -5,13 +5,14 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QSpinBox, QSlider, QLineEdit, QCheckBox, QGroupBox, QColorDialog,
-    QFrame, QScrollArea, QMessageBox, QFileDialog,
+    QFrame, QScrollArea, QMessageBox, QFileDialog, QComboBox,
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from app.features.settings.migration import LegacyDataMigrator, MigrationReport, MigrationSources, default_sources
 from app.shared.config import theme
 from app.shared.config import status_colors
+from app.shared.config.connection import DEFAULT_LOCAL_API_PORT, MODE_EXTERNAL, MODE_MANAGED
 from app.shared.config.paths import user_data_dir
 from app.shared.config.settings_io import load_settings, save_settings
 from app.shared.ui.tasks import TaskRunner
@@ -240,6 +241,28 @@ class TabSettings(QWidget):
         self.auto_interval_spin.setValue(0)
         self.auto_interval_spin.setSpecialValueText("無効")
         layout.addWidget(self.auto_interval_spin, row, 1)
+        row += 1
+
+        layout.addWidget(QLabel("ローカルAPIの起動"), row, 0)
+        self.local_api_mode_combo = QComboBox()
+        self.local_api_mode_combo.addItem("この画面が起動する（既定）", MODE_MANAGED)
+        self.local_api_mode_combo.addItem("手動で起動したAPIに接続する", MODE_EXTERNAL)
+        layout.addWidget(self.local_api_mode_combo, row, 1)
+        row += 1
+
+        layout.addWidget(QLabel("ローカルAPIのポート"), row, 0)
+        self.local_api_port_spin = QSpinBox()
+        self.local_api_port_spin.setRange(1024, 65535)
+        self.local_api_port_spin.setValue(DEFAULT_LOCAL_API_PORT)
+        layout.addWidget(self.local_api_port_spin, row, 1)
+        row += 1
+
+        note = QLabel(
+            "接続先は 127.0.0.1 のローカルAPIのみ。次回起動時に反映されます。"
+            "環境変数 RECEIPT_LOCAL_API_MODE / RECEIPT_LOCAL_PORT があればそちらを優先します。"
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note, row, 0, 1, 2)
 
         layout.setRowStretch(layout.rowCount(), 1)
         return group
@@ -344,6 +367,8 @@ class TabSettings(QWidget):
             "thumbnail_tile_height": self.tile_height_spin.value(),
             "diff_page_size": self.diff_page_size_spin.value(),
             "auto_interval": self.auto_interval_spin.value(),
+            "local_api_mode": self.local_api_mode_combo.currentData(),
+            "local_api_port": self.local_api_port_spin.value(),
             "grid_visible": self.grid_chk.isChecked(),
             "column_widths": {k: v.value() for k, v in self.col_width_spins.items()},
             "status_colors": {k: v.name() for k, v in self._status_colors.items()},
@@ -385,6 +410,12 @@ class TabSettings(QWidget):
             self.diff_page_size_spin.setValue(data["diff_page_size"])
         if "auto_interval" in data:
             self.auto_interval_spin.setValue(data["auto_interval"])
+        if "local_api_mode" in data:
+            index = self.local_api_mode_combo.findData(data["local_api_mode"])
+            if index >= 0:
+                self.local_api_mode_combo.setCurrentIndex(index)
+        if isinstance(data.get("local_api_port"), int):
+            self.local_api_port_spin.setValue(data["local_api_port"])
         if "grid_visible" in data:
             self.grid_chk.setChecked(data["grid_visible"])
         if "column_widths" in data:

@@ -60,6 +60,7 @@ class TabQuality(QWidget):
         self._page = 1
         self._num_pages = 1
         self._total = 0
+        self._loaded = False
         self._load_seq = 0
         self._target: ImageMeta | None = None
         self._tile_mode = False
@@ -235,6 +236,7 @@ class TabQuality(QWidget):
         self._page = page
         self._items = list(result.items)
         self._total = result.total
+        self._loaded = True
         self._num_pages = result.num_pages
         self._populate()
         if self._target is not None:
@@ -305,7 +307,10 @@ class TabQuality(QWidget):
         self.tile_view.set_items(tile_data, self._image_source, tile_w, tile_h)
 
     def _update_pager(self) -> None:
-        self.page_label.setText(f"ページ {self._page} / {self._num_pages}（全 {self._total} 件）")
+        if not self._loaded:
+            self.page_label.setText("未取得")
+        else:
+            self.page_label.setText(f"ページ {self._page} / {self._num_pages}（全 {self._total} 件）")
         self.prev_btn.setEnabled(self._page > 1)
         self.next_btn.setEnabled(self._page < self._num_pages)
 

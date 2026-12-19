@@ -72,6 +72,8 @@ class ApiClient:
         session = getattr(self._local, "session", None)
         if session is None:
             session = requests.Session()
+            # ローカルAPI（127.0.0.1）への通信を HTTP_PROXY 等のプロキシへ流さない
+            session.trust_env = False
             self._local.session = session
             with self._sessions_lock:
                 self._sessions.append(session)

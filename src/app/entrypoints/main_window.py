@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QTabWidget, QSplitter, QApplication, QMessageBox,
+    QLabel, QPushButton,
 )
 from PySide6.QtCore import Qt
 
 from app.shared.config import theme
 from app.shared.config import status_colors
-from app.shared.config.connection import load_connection_config
+from app.shared.config.connection import ConnectionConfig, load_connection_config
+from app.shared.config.settings_io import load_settings
 from app.shared.ui.tasks import TaskRunner
 from app.features.receipts.filter_sidebar import Sidebar
 from app.features.receipts.detail_panel import DetailPanel
@@ -29,11 +31,12 @@ from app.features.ingest.upload_tab import TabUpload
 from app.features.ingest.service import IngestService
 from app.features.settings.migration import LegacyDataMigrator
 from app.features.settings.settings_tab import TabSettings
+from app.api.errors import describe_api_error
+from app.runtime.local_api import LocalApiError, LocalApiManager, create_local_api
 
 
-def _build_api_client():
+def build_api_client(config: ConnectionConfig):
     """接続設定に応じてAPIクライアントを生成する（既定はローカルAPI）。"""
-    config = load_connection_config()
     if config.use_mock:
         from app.api.mocks import MockApiClient
         return MockApiClient()
@@ -49,11 +52,20 @@ class MainWindow(QMainWindow):
         runner: TaskRunner | None = None,
         autocomplete: AutocompleteStore | None = None,
         history: UploadHistory | None = None,
+        local_api: LocalApiManager | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Receipt Review Software")
         self.setMinimumSize(1800, 1000)
-        self._api_client = api_client if api_client is not None else _build_api_client()
+        if api_client is None:
+            # 接続先を明示しない場合は利用者設定から決める（ローカルAPIの起動も担当する）
+            config = load_connection_config(settings=load_settings())
+            api_client = build_api_client(config)
+            local_api = local_api if local_api is not None else create_local_api(config)
+        self._api_client = api_client
+        self._local_api = local_api
+        self._local_api_starting = False
+        self._shut_down = False
         self._runner = runner or TaskRunner(self)
         # 利用者ごとの保存データ（通信なし）
         self._autocomplete = autocomplete if autocomplete is not None else AutocompleteStore()
@@ -120,6 +132,14 @@ class MainWindow(QMainWindow):
         self._apply_splitter_sizes(theme.DETAIL_PANEL_WIDTH_PERCENT)
 
         root.addWidget(self._splitter, stretch=1)
+
+        # ローカルAPIの接続状態（失敗時は再接続できるようにする）
+        self.connection_label = QLabel()
+        self.reconnect_btn = QPushButton("再接続")
+        self.reconnect_btn.setVisible(False)
+        self.reconnect_btn.clicked.connect(self.connect_local_api)
+        self.statusBar().addWidget(self.connection_label, 1)
+        self.statusBar().addPermanentWidget(self.reconnect_btn)
 
     def _connect_signals(self) -> None:
         """コンポーネント間のシグナルをすべてここで接続する。"""
@@ -232,8 +252,42 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """画面表示後に初回データを読み込む（ウィンドウ生成時には通信しない）。"""
+        """画面表示後にローカルAPIを準備し、初回データを読み込む（ウィンドウ生成時には通信しない）。"""
+        if self._local_api is None:
+            self.load_initial_data()
+            return
+        self.connect_local_api()
+
+    def connect_local_api(self) -> None:
+        """ローカルAPIの起動・確認をバックグラウンドで行い、成功したら一覧を読み込む。"""
+        if self._local_api is None:
+            return
+        self.reconnect_btn.setEnabled(False)
+        self.connection_label.setStyleSheet("")
+        self.connection_label.setText(f"ローカルAPIを準備しています…（{self._local_api.base_url}）")
+        self._local_api_starting = True
+        self._runner.submit(
+            self._local_api.ensure_running,
+            on_success=self._on_local_api_ready,
+            on_error=self._on_local_api_failed,
+            label="ローカルAPIの起動",
+        )
+
+    def _on_local_api_ready(self, _status) -> None:
+        self._local_api_starting = False
+        self.reconnect_btn.setVisible(False)
+        self.connection_label.setStyleSheet("")
+        self.connection_label.setText(f"ローカルAPIに接続しました（{self._local_api.base_url}）")
         self.load_initial_data()
+
+    def _on_local_api_failed(self, exc: BaseException) -> None:
+        # 失敗してもモックやクラウドへ黙って切り替えない
+        self._local_api_starting = False
+        message = str(exc) if isinstance(exc, LocalApiError) else describe_api_error(exc)
+        self.connection_label.setStyleSheet("color: #D32F2F;")
+        self.connection_label.setText(f"ローカルAPIに接続できません。{message}")
+        self.reconnect_btn.setVisible(True)
+        self.reconnect_btn.setEnabled(True)
 
     def load_initial_data(self) -> None:
         self._tab_list.load_data()
@@ -260,9 +314,18 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def shutdown(self) -> None:
-        """実行中の処理の完了を待ち、通信資源を解放する。"""
+        """実行中の処理の完了を待ち、通信資源を解放する（複数回呼んでよい）。"""
+        if self._shut_down:
+            return
+        self._shut_down = True
         self.detail_panel.close_image_viewer()
+        if self._local_api is not None and self._local_api_starting:
+            # 起動待ちの間に閉じた場合は、待たずに起動中の子プロセスを止める
+            self._local_api.stop()
         self._runner.wait()
         close = getattr(self._api_client, "close", None)
         if callable(close):
             close()
+        if self._local_api is not None:
+            # 自分が起動した子プロセスだけを停止する（手動起動のAPIは止めない）
+            self._local_api.stop()
