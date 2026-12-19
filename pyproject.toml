@@ -19,3 +19,6 @@ dev = [
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+# 本番クラウドに接続するテストは通常実行に混ぜない（明示する場合: pytest -m live）
+addopts = "-m 'not live'"
+markers = ["live: 本番クラウドへ接続するテスト（RECEIPT_LIVE_TEST=1 も必要）"]

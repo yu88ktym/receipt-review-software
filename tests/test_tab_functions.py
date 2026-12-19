@@ -10,9 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from app.services.receipts_service import ReceiptsService
-from app.ui.ui_utils import resolve_trash_button_mode, image_meta_to_row, build_dup_maps
-from app.config.settings_io import load_settings, save_settings
+from app.features.receipts.service import ReceiptsService
+from app.shared.ui.formatters import resolve_trash_button_mode, image_meta_to_row
+from app.shared.ui.dup_roles import build_dup_maps
+from app.features.finalization.journal import build_journal_entry
+from app.shared.config.settings_io import load_settings, save_settings
 from app.api.routes import ApiRoutes
 from tests.mocks.mock_api_client import MockApiClient
 from tests.mocks.mock_data import DUMMY_IMAGES
@@ -103,28 +105,39 @@ def mock_client() -> MockApiClient:
     return MockApiClient()
 
 
+def _total(client: MockApiClient) -> int:
+    return client.list_images().total
+
+
 def test_ingest_single_image(mock_client: MockApiClient) -> None:
     """1件の画像送信後、件数が1増える。"""
-    before = len(mock_client.list_receipts())
+    before = _total(mock_client)
     mock_client.ingest_image(b"fake-image-data", "upload-1")
-    after = len(mock_client.list_receipts())
-    assert after == before + 1
+    assert _total(mock_client) == before + 1
 
 
 def test_ingest_multiple_images(mock_client: MockApiClient) -> None:
     """複数件の画像送信後、件数が送信数分増える。"""
-    before = len(mock_client.list_receipts())
+    before = _total(mock_client)
     for i in range(3):
         mock_client.ingest_image(b"fake", f"upload-{i}")
-    after = len(mock_client.list_receipts())
-    assert after == before + 3
+    assert _total(mock_client) == before + 3
+
+
+def test_ingest_same_upload_id_is_idempotent(mock_client: MockApiClient) -> None:
+    """同じ X-Upload-Id の再送では新しい画像を作らない。"""
+    first = mock_client.ingest_image(b"fake", "upload-same")
+    before = _total(mock_client)
+    again = mock_client.ingest_image(b"fake", "upload-same")
+    assert again["image_id"] == first["image_id"]
+    assert _total(mock_client) == before
 
 
 def test_ingest_image_status(mock_client: MockApiClient) -> None:
-    """送信後のステータスは INGESTED になる。"""
+    """送信後のステータスは INGESTED になり、応答は実APIと同じ形になる。"""
     resp = mock_client.ingest_image(b"fake", "upload-x")
-    new_id = resp["image_id"]
-    img = mock_client.get_image(new_id)
+    assert set(resp) == {"image_id", "status", "quality_level", "dedup_hit", "sha256", "created_at"}
+    img = mock_client.get_image(resp["image_id"])
     assert img["status"] == "INGESTED"
 
 
@@ -164,7 +177,7 @@ def test_trash_then_restore_button_mode(mock_client: MockApiClient) -> None:
 
 def test_save_and_load_settings(tmp_path: Path, monkeypatch) -> None:
     """save_settings / load_settings が正しく動作する。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     settings_file = tmp_path / "settings.json"
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", settings_file)
 
@@ -178,7 +191,7 @@ def test_save_and_load_settings(tmp_path: Path, monkeypatch) -> None:
 
 def test_load_settings_missing_file(tmp_path: Path, monkeypatch) -> None:
     """settings.json が存在しない場合は空の辞書を返す。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", tmp_path / "nonexistent.json")
 
     result = load_settings()
@@ -187,7 +200,7 @@ def test_load_settings_missing_file(tmp_path: Path, monkeypatch) -> None:
 
 def test_save_settings_json_content(tmp_path: Path, monkeypatch) -> None:
     """保存された JSON の内容が正しい。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     settings_file = tmp_path / "settings.json"
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", settings_file)
 
@@ -287,16 +300,78 @@ def test_confirm_btn_no_selection() -> None:
 
 def test_finalize_called_for_non_final_updated(mock_client: MockApiClient) -> None:
     """FINAL_UPDATED 以外のステータスで finalize_receipt が呼ばれると FINAL_UPDATED になる。"""
-    body = {"purchased_at": "2024-01-16", "total_amount": 1500, "store_name": "スーパーB", "payment_method": "クレジット"}
+    body = {"purchased_at": "2024-01-16", "total_amount": 1500, "store_name": "スーパーB", "payment_method": "クレジット", "journal_entry": None}
     result = mock_client.finalize_receipt("R-0002", body)
-    assert result["status"] == "FINAL_UPDATED"
+    assert result["ok"] is True
+    item = next(i for i in mock_client.list_images().items if i["image_id"] == "R-0002")
+    assert item["status"] == "FINAL_UPDATED"
+    assert (item.get("final_receipt") or {}).get("journal_entry") is not None
 
 
 def test_revise_called_for_final_updated(mock_client: MockApiClient) -> None:
     """FINAL_UPDATED ステータスで revise_final_receipt が呼ばれても例外が発生しない。"""
-    body = {"purchased_at": "2024-01-14", "total_amount": 9999, "store_name": "テスト", "payment_method": "現金"}
+    body = {"purchased_at": "2024-01-14", "total_amount": 9999, "store_name": "テスト", "payment_method": "現金", "journal_entry": None}
     result = mock_client.revise_final_receipt("R-0001", body)
-    assert result is not None
+    assert result["ok"] is True
+
+
+def test_reprocess_ocr_updates_status_and_journal(mock_client: MockApiClient) -> None:
+    """再OCR後、ステータスとOCR候補の仕訳が更新される。"""
+    result = mock_client.reprocess_ocr("R-0004")
+    assert result["status"] == "OCR_DONE"
+    item = next(i for i in mock_client.list_images().items if i["image_id"] == "R-0004")
+    assert item["quality_level"] == "NO_PROBLEM"
+    assert (item.get("ocr_receipt_info") or {}).get("journal_entry") is not None
+
+
+def test_build_journal_entry_balances_amount() -> None:
+    debit = {"account_id": "466", "account_name": "日用品費", "account_type": "費用"}
+    credit = {"account_id": "221", "account_name": "当月クレカ利用", "account_type": "負債"}
+    journal = build_journal_entry(993, "楽天ペイ", debit, credit)
+    assert journal["debit_lines"][0]["amount"] == 993
+    assert journal["credit_lines"][0]["amount"] == 993
+    assert journal["payment_method_detail"] == "楽天ペイ"
+
+
+def test_build_journal_entry_keeps_multiple_lines() -> None:
+    debit_lines = [
+        {
+            "side": "debit",
+            "account_id": "454",
+            "account_name": "食費",
+            "account_type": "費用",
+            "amount": 600,
+            "item_name": None,
+            "memo": None,
+            "tax_included": True,
+        },
+        {
+            "side": "debit",
+            "account_id": "466",
+            "account_name": "日用品費",
+            "account_type": "費用",
+            "amount": 393,
+            "item_name": None,
+            "memo": None,
+            "tax_included": True,
+        },
+    ]
+    credit_lines = [
+        {
+            "side": "credit",
+            "account_id": "221",
+            "account_name": "当月クレカ利用",
+            "account_type": "負債",
+            "amount": 993,
+            "item_name": None,
+            "memo": "支払手段: 楽天ペイ",
+            "tax_included": True,
+        }
+    ]
+    journal = build_journal_entry(993, "楽天ペイ", debit_lines, credit_lines)
+    assert len(journal["debit_lines"]) == 2
+    assert sum(line["amount"] for line in journal["debit_lines"]) == 993
+    assert sum(line["amount"] for line in journal["credit_lines"]) == 993
 
 
 # -----------------------------------------------------------------------
@@ -326,22 +401,19 @@ def test_dup_maps_no_child_for_standalone(service: ReceiptsService) -> None:
 def test_set_duplicate_creates_relationship(mock_client: MockApiClient) -> None:
     """set_duplicate 後、戻り値が正しい。"""
     result = mock_client.set_duplicate("R-0002", "R-0001")
-    assert result["image_id"] == "R-0002"
-    assert result["parent_image_id"] == "R-0001"
+    assert result == {"ok": True, "image_id": "R-0002", "parent_id": "R-0001"}
 
 
 def test_unset_duplicate_removes_relationship(mock_client: MockApiClient) -> None:
     """unset_duplicate 後の戻り値が正しい。"""
     result = mock_client.unset_duplicate("R-0004", "R-0003")
-    assert result["image_id"] == "R-0004"
-    assert result["parent_image_id"] == "R-0003"
+    assert result == {"ok": True, "image_id": "R-0004"}
 
 
 def test_reverse_parent_returns_correct_ids(mock_client: MockApiClient) -> None:
     """reverse_parent が正しい old/new parent_id を返す。"""
     result = mock_client.reverse_parent("R-0003", "R-0004")
-    assert result["old_parent_id"] == "R-0003"
-    assert result["new_parent_id"] == "R-0004"
+    assert result == {"ok": True, "new_parent_id": "R-0004", "old_parent_id": "R-0003"}
 
 
 def test_build_dup_maps_empty_list() -> None:
