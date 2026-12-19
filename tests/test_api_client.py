@@ -139,24 +139,44 @@ def test_restore_from_dustbox(api_client: ApiClient, requests_mock) -> None:
 
 def test_finalize_receipt(api_client: ApiClient, requests_mock) -> None:
     image_id = "R-0001"
-    body = {"store_name": "コンビニA", "total_amount": 3200}
+    body = {"store_name": "コンビニA", "total_amount": 3200, "journal_entry": None}
     requests_mock.post(
         _ROUTES.finalize(image_id),
-        json={"image_id": image_id, "status": "FINAL_UPDATED", **body},
+        json={"ok": True, "image_id": image_id},
     )
     result = api_client.finalize_receipt(image_id, body)
-    assert result["status"] == "FINAL_UPDATED"
+    assert result["ok"] is True
+    assert result["image_id"] == image_id
+    assert requests_mock.last_request.json()["journal_entry"] is None
 
 
 def test_revise_final_receipt(api_client: ApiClient, requests_mock) -> None:
     image_id = "R-0001"
-    body = {"total_amount": 4000}
+    body = {"total_amount": 4000, "journal_entry": None}
     requests_mock.put(
         _ROUTES.finalize(image_id),
-        json={"image_id": image_id, "status": "FINAL_UPDATED", **body},
+        json={"ok": True, "image_id": image_id},
     )
     result = api_client.revise_final_receipt(image_id, body)
-    assert result["total_amount"] == 4000
+    assert result["ok"] is True
+
+
+def test_reprocess_ocr(api_client: ApiClient, requests_mock) -> None:
+    image_id = "R-0001"
+    requests_mock.post(
+        _ROUTES.ocr_reprocess(image_id),
+        json={
+            "ok": True,
+            "image_id": image_id,
+            "status": "OCR_DONE",
+            "quality_level": "NO_PROBLEM",
+            "ocr_failed": False,
+        },
+    )
+    result = api_client.reprocess_ocr(image_id)
+    assert result["ok"] is True
+    assert result["status"] == "OCR_DONE"
+    assert result["ocr_failed"] is False
 
 
 # -----------------------------------------------------------------------

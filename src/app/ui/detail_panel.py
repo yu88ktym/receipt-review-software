@@ -1,14 +1,51 @@
 from __future__ import annotations
 
+import requests
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QFrame, QSizePolicy, QMessageBox,
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QObject, QRunnable, QThreadPool
 from PySide6.QtGui import QPixmap
 from app.config import theme
-from app.ui.ui_utils import resolve_trash_button_mode
+from app.ui.ui_utils import (
+    extract_api_error_detail,
+    format_amount,
+    format_display_date,
+    resolve_trash_button_mode,
+)
 from app.ui.image_viewer import ImageViewer
+
+
+class _ReprocessOcrSignals(QObject):
+    """再OCRワーカーがUIスレッドへ結果を返すためのシグナルホルダー。"""
+
+    succeeded = Signal(str, object)
+    failed = Signal(str, object)
+    finished = Signal(str)
+
+
+class _ReprocessOcrTask(QRunnable):
+    """再OCR API をバックグラウンドで呼び出すワーカー。"""
+
+    def __init__(self, api_client, image_id: str) -> None:
+        super().__init__()
+        self._api_client = api_client.fork()
+        self._image_id = image_id
+        self.signals = _ReprocessOcrSignals()
+
+    def run(self) -> None:
+        try:
+            result = self._api_client.reprocess_ocr(self._image_id)
+        except requests.HTTPError as exc:
+            code, message, _details = extract_api_error_detail(exc)
+            self.signals.failed.emit(self._image_id, ("http", code, message))
+        except Exception as exc:
+            self.signals.failed.emit(self._image_id, ("exception", str(exc)))
+        else:
+            self.signals.succeeded.emit(self._image_id, result)
+        finally:
+            self.signals.finished.emit(self._image_id)
 
 
 class DetailPanel(QWidget):
@@ -18,15 +55,23 @@ class DetailPanel(QWidget):
     trash_requested = Signal(str)    # image_id
     restore_requested = Signal(str)  # image_id
     list_refresh_needed = Signal()
+    reprocess_completed = Signal(str)
 
-    def __init__(self, api_client=None, parent: QWidget | None = None) -> None:
+    def __init__(self, api_client=None, service=None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._current_image_id: str | None = None
         self._api_client = api_client
+        self._service = service
         self._image_viewers: list[ImageViewer] = []
+        self._pending_reprocess_ids: set[str] = set()
+        self._reprocess_tasks: dict[str, _ReprocessOcrTask] = {}
         self._thumb_pixmap: QPixmap | None = None
         self._build_ui()
         self.closed.connect(self._close_image_viewers)
+
+    @property
+    def current_image_id(self) -> str | None:
+        return self._current_image_id
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -68,6 +113,7 @@ class DetailPanel(QWidget):
             ("status", "ステータス"),
             ("quality_level", "品質レベル"),
             ("integrity_status", "整合性ステータス"),
+            ("ocr_failed", "OCR失敗"),
         ]
         for key, label_text in field_defs:
             row = QHBoxLayout()
@@ -101,6 +147,15 @@ class DetailPanel(QWidget):
         self.original_btn.setProperty("flat", "true")
         self.original_btn.clicked.connect(self._on_show_original)
         layout.addWidget(self.original_btn)
+
+        layout.addWidget(_divider())
+
+        ocr_heading = QLabel("OCR操作")
+        layout.addWidget(ocr_heading)
+
+        self.reprocess_ocr_btn = QPushButton("再OCR")
+        self.reprocess_ocr_btn.clicked.connect(self._on_reprocess_ocr)
+        layout.addWidget(self.reprocess_ocr_btn)
 
         layout.addWidget(_divider())
 
@@ -141,17 +196,17 @@ class DetailPanel(QWidget):
         # image_id / created_at はトップレベル
         self._current_image_id = str(data.get("image_id", ""))
         self.fields["image_id"].setText(self._current_image_id or "—")
-        self.fields["created_at"].setText(str(data.get("created_at", "—")))
+        self.fields["created_at"].setText(format_display_date(data.get("created_at")))
 
         # 購入情報は final_receipt → ocr_receipt_info の順で参照
         self.fields["purchased_at"].setText(
-            str(final.get("purchased_at") or ocr.get("purchased_at") or "—")
+            format_display_date(final.get("purchased_at") or ocr.get("purchased_at"))
         )
         total = (
             final["total_amount"] if "total_amount" in final and final["total_amount"] is not None
             else ocr.get("total_amount")
         )
-        self.fields["total_amount"].setText(f"¥{total:,}" if total is not None else "—")
+        self.fields["total_amount"].setText(format_amount(total))
         self.fields["store_name"].setText(
             str(final.get("store_name") or ocr.get("store_name") or "—")
         )
@@ -163,11 +218,13 @@ class DetailPanel(QWidget):
         self.fields["status"].setText(status or "—")
         self.fields["quality_level"].setText(str(data.get("quality_level", "—")))
         self.fields["integrity_status"].setText(str(data.get("integrity_status", "—")))
+        self.fields["ocr_failed"].setText(_format_bool(data.get("ocr_failed")))
 
         # ゴミ箱/復元ボタンをステータスに応じて切り替え
         mode = resolve_trash_button_mode(status)
         self.trash_btn.setVisible(mode == "trash")
         self.restore_btn.setVisible(mode == "restore")
+        self._update_reprocess_button_state(status)
 
         # サムネイルを読み込む
         self._load_image("thumb")
@@ -178,13 +235,19 @@ class DetailPanel(QWidget):
 
     def reload(self) -> None:
         """現在表示中の画像データをAPIから再取得して詳細パネルを更新する。"""
-        if self._current_image_id is None or self._api_client is None or not self.isVisible():
+        if self._current_image_id is None or not self.isVisible():
             return
         try:
-            data = self._api_client.get_image(self._current_image_id)
+            if self._service is not None:
+                data = self._service.get_receipt(self._current_image_id, force_refresh=True)
+            elif self._api_client is not None:
+                data = self._api_client.get_image(self._current_image_id)
+            else:
+                data = None
         except Exception:
             return
-        self.load(data)
+        if data is not None:
+            self.load(data)
 
     def _load_image(self, variant: str) -> None:
         """指定バリアントの画像をAPIから取得して image_label に表示する。"""
@@ -251,6 +314,56 @@ class DetailPanel(QWidget):
         viewer.raise_()
         viewer.activateWindow()
 
+    def _on_reprocess_ocr(self) -> None:
+        """現在の画像に対して再OCRを実行する。"""
+        if self._current_image_id is None or self._api_client is None:
+            return
+        image_id = self._current_image_id
+        if image_id in self._pending_reprocess_ids:
+            return
+        self._pending_reprocess_ids.add(image_id)
+        self._update_reprocess_button_state()
+
+        task = _ReprocessOcrTask(self._api_client, image_id)
+        task.signals.succeeded.connect(self._on_reprocess_ocr_succeeded)
+        task.signals.failed.connect(self._on_reprocess_ocr_failed)
+        task.signals.finished.connect(self._on_reprocess_ocr_finished)
+        self._reprocess_tasks[image_id] = task
+        QThreadPool.globalInstance().start(task)
+
+    def _on_reprocess_ocr_succeeded(self, image_id: str, result: object) -> None:
+        result_data = result if isinstance(result, dict) else {}
+        if self._current_image_id == image_id:
+            self.fields["status"].setText(str(result_data.get("status") or "—"))
+            self.fields["quality_level"].setText(str(result_data.get("quality_level") or "—"))
+            self.fields["ocr_failed"].setText(_format_bool(result_data.get("ocr_failed")))
+        self.list_refresh_needed.emit()
+        self.reprocess_completed.emit(image_id)
+
+        if self._current_image_id == image_id and result_data.get("ocr_failed"):
+            QMessageBox.information(self, "再OCR", "再OCRは完了しましたが、OCR結果は失敗扱いです。")
+
+    def _on_reprocess_ocr_failed(self, image_id: str, error: object) -> None:
+        if not isinstance(error, tuple):
+            QMessageBox.warning(self, "再OCRエラー", "再OCR処理に失敗しました。")
+            return
+        kind = error[0]
+        if kind == "http" and len(error) >= 3:
+            _kind, code, message = error
+            QMessageBox.warning(self, "再OCRエラー", _reprocess_error_message(str(code), str(message)))
+            return
+        if kind == "exception" and len(error) >= 2:
+            _kind, message = error
+            QMessageBox.warning(self, "再OCRエラー", f"再OCR処理に失敗しました。\n{message}")
+            return
+        QMessageBox.warning(self, "再OCRエラー", "再OCR処理に失敗しました。")
+
+    def _on_reprocess_ocr_finished(self, image_id: str) -> None:
+        self._pending_reprocess_ids.discard(image_id)
+        self._reprocess_tasks.pop(image_id, None)
+        if self._current_image_id == image_id:
+            self._update_reprocess_button_state()
+
     def _on_viewer_closed(self, viewer: ImageViewer) -> None:
         """ビューアが閉じられたときにリストから除去する。"""
         try:
@@ -282,6 +395,7 @@ class DetailPanel(QWidget):
         self.fields["status"].setText("DROPPED")
         self.trash_btn.setVisible(False)
         self.restore_btn.setVisible(True)
+        self._update_reprocess_button_state("DROPPED")
         self.list_refresh_needed.emit()
 
     def _on_restore(self) -> None:
@@ -298,7 +412,16 @@ class DetailPanel(QWidget):
         self.fields["status"].setText("INGESTED")
         self.restore_btn.setVisible(False)
         self.trash_btn.setVisible(True)
+        self._update_reprocess_button_state("INGESTED")
         self.list_refresh_needed.emit()
+
+    def _update_reprocess_button_state(self, status: str | None = None) -> None:
+        image_id = self._current_image_id
+        pending = bool(image_id) and image_id in self._pending_reprocess_ids
+        current_status = status if status is not None else self.fields["status"].text()
+        can_reprocess = bool(image_id) and current_status != "DROPPED" and not pending
+        self.reprocess_ocr_btn.setText("再OCR中..." if pending else "再OCR")
+        self.reprocess_ocr_btn.setEnabled(can_reprocess)
 
 
 def _divider() -> QFrame:
@@ -306,3 +429,22 @@ def _divider() -> QFrame:
     line.setFrameShape(QFrame.Shape.HLine)
     line.setFrameShadow(QFrame.Shadow.Sunken)
     return line
+
+
+def _format_bool(value: object) -> str:
+    if value is True:
+        return "はい"
+    if value is False:
+        return "いいえ"
+    return "—"
+
+
+def _reprocess_error_message(code: str, fallback: str) -> str:
+    messages = {
+        "unauthorized": "認証に失敗しました。",
+        "ror.image_missing": "対象レシートが見つかりません。",
+        "ror.already_dropped": "ゴミ箱に移動済みのため再OCRできません。",
+        "ror.original_missing": "原本画像が存在しないため再OCRできません。",
+        "internal_error": "再OCR処理に失敗しました。",
+    }
+    return messages.get(code, f"再OCR処理に失敗しました。\n[{code}] {fallback}")

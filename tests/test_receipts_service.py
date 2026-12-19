@@ -96,7 +96,18 @@ def test_fetch_list_filter_date_range(service: ReceiptsService) -> None:
 
 def test_fetch_list_exclude_duplicates(service: ReceiptsService) -> None:
     items = service.fetch_list(exclude_duplicates=True)
-    assert all(not i.get("dedup_hit", False) for i in items)
+    ids = {i["image_id"] for i in items}
+    assert "R-0004" not in ids
+    assert "R-0003" in ids
+    assert all(not i.get("duplicate_of") for i in items)
+
+
+def test_fetch_list_exclude_duplicates_removes_child_even_without_dedup_hit(mock_client: MockApiClient) -> None:
+    item = next(i for i in mock_client._images if i["image_id"] == "R-0004")
+    item["dedup_hit"] = False
+    service = ReceiptsService(mock_client)  # type: ignore[arg-type]
+    ids = {i["image_id"] for i in service.fetch_list(exclude_duplicates=True)}
+    assert "R-0004" not in ids
 
 
 # -----------------------------------------------------------------------

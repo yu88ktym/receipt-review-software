@@ -52,9 +52,18 @@ class ReceiptsService:
             exclude_duplicates=exclude_duplicates,
         )
 
-    def get_receipt(self, image_id: str) -> ImageMeta | None:
-        """キャッシュから単一レシートを返す。キャッシュになければAPIから取得する。"""
-        if self._cache is not None:
+    def get_receipt(self, image_id: str, *, force_refresh: bool = False) -> ImageMeta | None:
+        """一覧APIを優先して単一レシートを返す。必要に応じて強制再取得する。"""
+        try:
+            items = self.fetch_list(force_refresh=force_refresh)
+        except Exception:
+            items = self._cache or []
+
+        for item in items:
+            if item.get("image_id") == image_id:
+                return item
+
+        if self._cache is not None and not force_refresh:
             for item in self._cache:
                 if item.get("image_id") == image_id:
                     return item
@@ -106,7 +115,7 @@ class ReceiptsService:
                 if (_receipt_created_at(r) or "") <= until
             ]
         if exclude_duplicates:
-            result = [r for r in result if not r.get("dedup_hit", False)]
+            result = [r for r in result if not _is_duplicate_child(r)]
         return result
 
 
@@ -120,3 +129,8 @@ def _receipt_store_name(meta: ImageMeta) -> str:
 def _receipt_created_at(meta: ImageMeta) -> str:
     """created_at を返し、旧データでは upload_date にフォールバックする。"""
     return meta.get("created_at") or meta.get("upload_date") or ""
+
+
+def _is_duplicate_child(meta: ImageMeta) -> bool:
+    """親子設定済みの子画像かどうかを返す。"""
+    return bool(meta.get("duplicate_of") or meta.get("parent_image_id") or meta.get("is_duplicate"))

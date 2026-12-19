@@ -5,13 +5,15 @@ import uuid
 
 from app.models.types import (
     ApiMetaResponse,
+    FinalizeReceiptResponse,
     ImageMeta,
     IngestImageResponse,
+    ReprocessOcrResponse,
     ReverseParentResponse,
     SetDuplicateResponse,
     UnsetDuplicateResponse,
 )
-from tests.mocks.mock_data import DUMMY_IMAGES, DUMMY_META
+from tests.mocks.mock_data import DUMMY_IMAGES, DUMMY_META, make_journal_entry
 
 
 class MockApiClient:
@@ -53,7 +55,8 @@ class MockApiClient:
     def get_image(self, image_id: str) -> ImageMeta:
         for img in self._images:
             if img["image_id"] == image_id:
-                return copy.deepcopy(img)
+                data = {k: v for k, v in img.items() if k not in ("ocr_receipt_info", "final_receipt")}
+                return copy.deepcopy(data)
         raise KeyError(f"image_id={image_id!r} not found")
 
     def get_image_file(self, image_id: str, variant: str) -> bytes:
@@ -89,16 +92,38 @@ class MockApiClient:
     def restore_from_dustbox(self, image_id: str) -> None:
         self._update_status(image_id, "INGESTED")
 
-    def finalize_receipt(self, image_id: str, body: dict) -> ImageMeta:
+    def finalize_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         img = self._find(image_id)
-        img.update(body)
+        img["final_receipt"] = _normalize_receipt_info(body)
         img["status"] = "FINAL_UPDATED"
-        return copy.deepcopy(img)
+        self._etag = uuid.uuid4().hex
+        return {"ok": True, "image_id": image_id}
 
-    def revise_final_receipt(self, image_id: str, body: dict) -> ImageMeta:
+    def revise_final_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         img = self._find(image_id)
-        img.update(body)
-        return copy.deepcopy(img)
+        img["final_receipt"] = _normalize_receipt_info(body)
+        img["status"] = "FINAL_UPDATED"
+        self._etag = uuid.uuid4().hex
+        return {"ok": True, "image_id": image_id}
+
+    def reprocess_ocr(self, image_id: str) -> ReprocessOcrResponse:
+        img = self._find(image_id)
+        if img.get("status") == "DROPPED":
+            raise ValueError("ror.already_dropped")
+        current_ocr = img.get("ocr_receipt_info") or {}
+        img["ocr_receipt_info"] = _normalize_receipt_info(current_ocr)
+        img["status"] = "OCR_DONE"
+        img["quality_level"] = "NO_PROBLEM"
+        img["ocr_failed"] = False
+        img["rev"] = int(img.get("rev") or 0) + 1
+        self._etag = uuid.uuid4().hex
+        return {
+            "ok": True,
+            "image_id": image_id,
+            "status": "OCR_DONE",
+            "quality_level": "NO_PROBLEM",
+            "ocr_failed": False,
+        }
 
     def set_duplicate(
         self, image_id: str, parent_id: str
@@ -145,3 +170,14 @@ class MockApiClient:
         img = self._find(image_id)
         img["status"] = status
         self._etag = uuid.uuid4().hex
+
+
+def _normalize_receipt_info(body: dict) -> dict:
+    receipt = dict(body)
+    receipt.setdefault("is_finalized_parent", False)
+    if "journal_entry" not in receipt or receipt["journal_entry"] is None:
+        receipt["journal_entry"] = make_journal_entry(
+            receipt.get("total_amount"),
+            receipt.get("payment_method"),
+        )
+    return receipt

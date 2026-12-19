@@ -25,6 +25,9 @@ class ApiRoutes:
     def finalize(self, image_id: str) -> str:
         return f"{self._base}/api/images/{image_id}/finalize"
 
+    def ocr_reprocess(self, image_id: str) -> str:
+        return f"{self._base}/api/images/{image_id}/ocr:reprocess"
+
     def duplicate(self, image_id: str) -> str:
         return f"{self._base}/api/images/{image_id}/duplicate"
 

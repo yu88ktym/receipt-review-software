@@ -12,6 +12,7 @@ import pytest
 
 from app.services.receipts_service import ReceiptsService
 from app.ui.ui_utils import resolve_trash_button_mode, image_meta_to_row, build_dup_maps
+from app.ui.tabs.tab_final_edit import build_journal_entry
 from app.config.settings_io import load_settings, save_settings
 from app.api.routes import ApiRoutes
 from tests.mocks.mock_api_client import MockApiClient
@@ -287,16 +288,78 @@ def test_confirm_btn_no_selection() -> None:
 
 def test_finalize_called_for_non_final_updated(mock_client: MockApiClient) -> None:
     """FINAL_UPDATED 以外のステータスで finalize_receipt が呼ばれると FINAL_UPDATED になる。"""
-    body = {"purchased_at": "2024-01-16", "total_amount": 1500, "store_name": "スーパーB", "payment_method": "クレジット"}
+    body = {"purchased_at": "2024-01-16", "total_amount": 1500, "store_name": "スーパーB", "payment_method": "クレジット", "journal_entry": None}
     result = mock_client.finalize_receipt("R-0002", body)
-    assert result["status"] == "FINAL_UPDATED"
+    assert result["ok"] is True
+    item = next(i for i in mock_client.list_receipts() if i["image_id"] == "R-0002")
+    assert item["status"] == "FINAL_UPDATED"
+    assert (item.get("final_receipt") or {}).get("journal_entry") is not None
 
 
 def test_revise_called_for_final_updated(mock_client: MockApiClient) -> None:
     """FINAL_UPDATED ステータスで revise_final_receipt が呼ばれても例外が発生しない。"""
-    body = {"purchased_at": "2024-01-14", "total_amount": 9999, "store_name": "テスト", "payment_method": "現金"}
+    body = {"purchased_at": "2024-01-14", "total_amount": 9999, "store_name": "テスト", "payment_method": "現金", "journal_entry": None}
     result = mock_client.revise_final_receipt("R-0001", body)
-    assert result is not None
+    assert result["ok"] is True
+
+
+def test_reprocess_ocr_updates_status_and_journal(mock_client: MockApiClient) -> None:
+    """再OCR後、ステータスとOCR候補の仕訳が更新される。"""
+    result = mock_client.reprocess_ocr("R-0004")
+    assert result["status"] == "OCR_DONE"
+    item = next(i for i in mock_client.list_receipts() if i["image_id"] == "R-0004")
+    assert item["quality_level"] == "NO_PROBLEM"
+    assert (item.get("ocr_receipt_info") or {}).get("journal_entry") is not None
+
+
+def test_build_journal_entry_balances_amount() -> None:
+    debit = {"account_id": "466", "account_name": "日用品費", "account_type": "費用"}
+    credit = {"account_id": "221", "account_name": "当月クレカ利用", "account_type": "負債"}
+    journal = build_journal_entry(993, "楽天ペイ", debit, credit)
+    assert journal["debit_lines"][0]["amount"] == 993
+    assert journal["credit_lines"][0]["amount"] == 993
+    assert journal["payment_method_detail"] == "楽天ペイ"
+
+
+def test_build_journal_entry_keeps_multiple_lines() -> None:
+    debit_lines = [
+        {
+            "side": "debit",
+            "account_id": "454",
+            "account_name": "食費",
+            "account_type": "費用",
+            "amount": 600,
+            "item_name": None,
+            "memo": None,
+            "tax_included": True,
+        },
+        {
+            "side": "debit",
+            "account_id": "466",
+            "account_name": "日用品費",
+            "account_type": "費用",
+            "amount": 393,
+            "item_name": None,
+            "memo": None,
+            "tax_included": True,
+        },
+    ]
+    credit_lines = [
+        {
+            "side": "credit",
+            "account_id": "221",
+            "account_name": "当月クレカ利用",
+            "account_type": "負債",
+            "amount": 993,
+            "item_name": None,
+            "memo": "支払手段: 楽天ペイ",
+            "tax_included": True,
+        }
+    ]
+    journal = build_journal_entry(993, "楽天ペイ", debit_lines, credit_lines)
+    assert len(journal["debit_lines"]) == 2
+    assert sum(line["amount"] for line in journal["debit_lines"]) == 993
+    assert sum(line["amount"] for line in journal["credit_lines"]) == 993
 
 
 # -----------------------------------------------------------------------

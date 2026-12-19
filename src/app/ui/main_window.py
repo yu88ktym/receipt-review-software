@@ -75,7 +75,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._tab_settings, "設定")
 
         # 右詳細パネル
-        self.detail_panel = DetailPanel(api_client=self._api_client)
+        self.detail_panel = DetailPanel(api_client=self._api_client, service=self._service)
         self.detail_panel.closed.connect(self._on_detail_closed)
 
         self._splitter.addWidget(self.tabs)
@@ -101,9 +101,13 @@ class MainWindow(QMainWindow):
 
         # サイドバー: フィルタ変更 → 一覧更新
         self.sidebar.filter_changed.connect(self._tab_list.load_data)
+        self.sidebar.filter_changed.connect(self._tab_final_edit.load_data)
 
         # 詳細パネル: ゴミ箱操作完了 → 一覧リフレッシュ
         self.detail_panel.list_refresh_needed.connect(self._tab_list.refresh)
+        self.detail_panel.list_refresh_needed.connect(self._tab_final_edit.refresh)
+        self.detail_panel.list_refresh_needed.connect(self._tab_dups.refresh)
+        self.detail_panel.reprocess_completed.connect(self._on_reprocess_completed)
 
         # 確定値編集・Dups: 操作完了 → 一覧リフレッシュ + 詳細パネル再取得
         self._tab_final_edit.list_refresh_needed.connect(self._tab_list.refresh)
@@ -164,3 +168,12 @@ class MainWindow(QMainWindow):
         """いずれかのタブで表示モードが切り替えられたとき、他のタブにも伝播する。"""
         for tab in (self._tab_list, self._tab_final_edit, self._tab_quality, self._tab_dups):
             tab.set_tile_mode(tile_mode)
+
+    def _on_reprocess_completed(self, image_id: str) -> None:
+        """再OCR後、一覧API由来の最新データで詳細パネルを再描画する。"""
+        self._service.invalidate_cache()
+        if not self.detail_panel.isVisible() or self.detail_panel.current_image_id != image_id:
+            return
+        item = self._service.get_receipt(image_id, force_refresh=True)
+        if item is not None:
+            self.detail_panel.load(item)

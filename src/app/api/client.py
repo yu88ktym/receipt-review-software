@@ -5,8 +5,10 @@ import requests
 from app.api.routes import ApiRoutes
 from app.models.types import (
     ApiMetaResponse,
+    FinalizeReceiptResponse,
     ImageMeta,
     IngestImageResponse,
+    ReprocessOcrResponse,
     ReverseParentResponse,
     SetDuplicateResponse,
     UnsetDuplicateResponse,
@@ -19,11 +21,17 @@ class ApiClient:
     """APIサーバとのHTTP通信を担うクライアント。"""
 
     def __init__(self, base_url: str, api_key: str) -> None:
+        self._base_url = base_url
+        self._api_key = api_key
         self._routes = ApiRoutes(base_url)
         self._session = requests.Session()
         self._session.headers.update({"X-API-Key": api_key})
         # サムネイル等の画像バイナリをセッション中にキャッシュする
         self._image_cache: dict[tuple[str, str], bytes] = {}
+
+    def fork(self) -> ApiClient:
+        """バックグラウンド処理用に独立したセッションを持つクライアントを返す。"""
+        return type(self)(self._base_url, self._api_key)
 
     # ------------------------------------------------------------------
     # メタ情報
@@ -115,13 +123,18 @@ class ApiClient:
         resp = self._session.delete(self._routes.dustbox(image_id))
         resp.raise_for_status()
 
-    def finalize_receipt(self, image_id: str, body: dict) -> ImageMeta:
+    def finalize_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         resp = self._session.post(self._routes.finalize(image_id), json=body)
         resp.raise_for_status()
         return resp.json()
 
-    def revise_final_receipt(self, image_id: str, body: dict) -> ImageMeta:
+    def revise_final_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         resp = self._session.put(self._routes.finalize(image_id), json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def reprocess_ocr(self, image_id: str) -> ReprocessOcrResponse:
+        resp = self._session.post(self._routes.ocr_reprocess(image_id))
         resp.raise_for_status()
         return resp.json()
 

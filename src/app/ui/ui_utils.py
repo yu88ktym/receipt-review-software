@@ -6,6 +6,16 @@ import requests
 from app.models.types import ImageMeta
 
 
+def format_display_date(value: str | None) -> str:
+    """日付/日時文字列を一覧・詳細表示向けに整形する。"""
+    if not value:
+        return "—"
+    text = str(value)
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return text
+
+
 def build_dup_maps(
     items: list[ImageMeta],
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
@@ -56,11 +66,10 @@ def image_meta_to_row(meta: ImageMeta) -> tuple[str, ...]:
     final: dict = meta.get("final_receipt") or {}
     ocr: dict = meta.get("ocr_receipt_info") or {}
 
-    purchase_date = (
+    purchase_date = format_display_date(
         final.get("purchased_at")
         or ocr.get("purchased_at")
         or meta.get("purchase_date")
-        or "—"
     )
     if "total_amount" in meta:
         total_amount = meta.get("total_amount")
@@ -80,7 +89,35 @@ def image_meta_to_row(meta: ImageMeta) -> tuple[str, ...]:
 
     amount_str = format_amount(total_amount)
 
-    return (image_id, created_at, purchase_date, amount_str, store_name, payment_method, status)
+    return (
+        image_id,
+        format_display_date(created_at),
+        purchase_date,
+        amount_str,
+        store_name,
+        payment_method,
+        status,
+    )
+
+
+def extract_api_error_detail(
+    exc: requests.HTTPError,
+) -> tuple[str, str, dict[str, object]]:
+    """HTTPErrorから API の code/message/details を抽出する。"""
+    try:
+        if exc.response is None:
+            return "unknown", str(exc), {}
+        detail = exc.response.json().get("detail", {})
+        if isinstance(detail, dict):
+            code = str(detail.get("code", "unknown"))
+            message = str(detail.get("message", str(exc)))
+            details = detail.get("details", {})
+            if isinstance(details, dict):
+                return code, message, details
+            return code, message, {}
+        return "unknown", str(detail), {}
+    except Exception:
+        return "unknown", str(exc), {}
 
 
 def extract_api_error(exc: requests.HTTPError) -> str:
@@ -89,19 +126,9 @@ def extract_api_error(exc: requests.HTTPError) -> str:
     レスポンスのJSONに {"detail": {"code": ..., "message": ...}} 形式が含まれる場合は
     コードとメッセージを組み合わせた文字列を返す。そうでなければ例外の文字列表現を返す。
     """
-    try:
-        if exc.response is None:
-            return str(exc)
-        detail = exc.response.json().get("detail", {})
-        if isinstance(detail, dict):
-            code = detail.get("code", "unknown")
-            message = detail.get("message", str(exc))
-            details = detail.get("details", {})
-            error_text = f"[{code}] {message}"
-            if details:
-                details_str = ", ".join(f"{k}={repr(v)}" for k, v in details.items())
-                error_text += f" ({details_str})"
-            return error_text
-        return str(detail)
-    except Exception:
-        return str(exc)
+    code, message, details = extract_api_error_detail(exc)
+    error_text = f"[{code}] {message}"
+    if details:
+        details_str = ", ".join(f"{k}={repr(v)}" for k, v in details.items())
+        error_text += f" ({details_str})"
+    return error_text

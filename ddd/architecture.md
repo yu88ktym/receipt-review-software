@@ -1,5 +1,33 @@
 # アーキテクチャ設計ドキュメント
 
+## 0. 実行コマンド
+
+依存関係のインストール:
+
+```bash
+uv sync
+```
+
+アプリ起動:
+
+```bash
+PYTHONPATH=src uv run python src/app/main.py
+```
+
+テスト実行:
+
+```bash
+PYTHONPATH=src uv run pytest
+```
+
+`src/app/.env` が存在する場合は起動時に自動で読み込む。APIサーバを使わずに動作確認する場合は `USE_MOCK=true` を設定する。
+
+## 0-1. API仕様追従メモ
+
+- 再OCRは詳細パネルから `POST /api/images/{image_id}/ocr:reprocess` を実行する。
+- 確定送信・遡及修正は `journal_entry` を含む `ReceiptInfo` 形式を送信する。`journal_entry` がない旧データは `null` を許容する。
+- `GET /api/images/{image_id}` は `ocr_receipt_info` と `final_receipt` を返さないため、詳細パネルの再描画は一覧APIまたは差分API相当の `ImageSummary` データを使う。
+
 ## 1. パッケージ構成・クラス図（ハイブリッド）
 
 ### 1-1. 全体パッケージ図
