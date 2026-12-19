@@ -18,7 +18,6 @@ _HEADERS = ["レシートID", "アップロード日", "購入日", "合計金�
 _STATUS_COL = 6
 _DUP_COL = 7
 _ACTION_COL = 8
-_FETCH_FILTER_KEYS = ("status", "quality_level", "keyword", "since", "until", "exclude_duplicates")
 _JOURNAL_ACCOUNT_COL = 0
 _JOURNAL_AMOUNT_COL = 1
 _JOURNAL_MEMO_COL = 2
@@ -234,28 +233,17 @@ class TabFinalEdit(QWidget):
         """サービスまたはAPIクライアントからデータを取得してテーブルを更新する。"""
         if filters is not None:
             self._filters = filters
-        if self._service is not None:
-            fetch_params = {k: v for k, v in self._filters.items() if k in _FETCH_FILTER_KEYS}
-            try:
-                self._all_items = self._service.fetch_list(
-                    force_refresh=force_refresh,
-                    **fetch_params,
-                )
-            except Exception as exc:
-                self._show_message(f"データ取得エラー: {exc}", error=True)
-                return
-        elif self._api_client is not None:
-            try:
-                self._all_items = self._api_client.list_receipts()
-            except Exception as exc:
-                self._show_message(f"データ取得エラー: {exc}", error=True)
-                return
+        if self._service is None:
+            return
+        try:
+            self._all_items = self._service.fetch_all(self._filters, force_refresh=force_refresh)
+        except Exception as exc:
+            self._show_message(f"データ取得エラー: {exc}", error=True)
+            return
         self._populate()
 
     def refresh(self) -> None:
         """一覧を強制再取得する（外部からも呼び出し可能）。"""
-        if self._service is not None:
-            self._service.invalidate_cache()
         self.load_data(force_refresh=True)
 
     # ------------------------------------------------------------------

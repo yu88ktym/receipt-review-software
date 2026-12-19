@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QProgressBar, QMessageBox,
 )
 from PySide6.QtCore import Qt, Signal
+from app.api.upload_media import UPLOAD_FILE_DIALOG_FILTER
 from app.config import theme
 from app.ui.ui_utils import extract_api_error
 
@@ -61,7 +62,7 @@ class TabUpload(QWidget):
 
     def _on_select(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
-            self, "画像を選択", "", "画像ファイル (*.jpg *.jpeg *.png *.webp *.heic)"
+            self, "画像・PDFを選択", "", UPLOAD_FILE_DIALOG_FILTER
         )
         self._selected_files = files
         if files:

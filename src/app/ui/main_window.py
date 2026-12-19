@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 
 from app.config import theme
 from app.config import status_colors
-from app.config.env import API_BASE, API_KEY, USE_MOCK
+from app.config.connection import load_connection_config
 from app.ui.sidebar import Sidebar
 from app.ui.detail_panel import DetailPanel
 from app.ui.tabs.tab_list import TabList
@@ -20,12 +20,13 @@ from app.services.receipts_service import ReceiptsService
 
 
 def _build_api_client():
-    """USE_MOCKフラグに応じてAPIクライアントを生成する。"""
-    if USE_MOCK:
-        from app.api.mock_client import MockApiClient
+    """接続設定に応じてAPIクライアントを生成する（既定はローカルAPI）。"""
+    config = load_connection_config()
+    if config.use_mock:
+        from app.api.mocks import MockApiClient
         return MockApiClient()
     from app.api.client import ApiClient
-    return ApiClient(API_BASE, API_KEY)
+    return ApiClient(config.base_url)
 
 
 class MainWindow(QMainWindow):
@@ -171,9 +172,11 @@ class MainWindow(QMainWindow):
 
     def _on_reprocess_completed(self, image_id: str) -> None:
         """再OCR後、一覧API由来の最新データで詳細パネルを再描画する。"""
-        self._service.invalidate_cache()
         if not self.detail_panel.isVisible() or self.detail_panel.current_image_id != image_id:
             return
-        item = self._service.get_receipt(image_id, force_refresh=True)
+        try:
+            item = self._service.get_receipt(image_id, force_refresh=True)
+        except Exception:
+            return
         if item is not None:
             self.detail_panel.load(item)

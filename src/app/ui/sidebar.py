@@ -3,6 +3,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QComboBox, QCheckBox, QDateEdit, QSpinBox, QFrame,
 )
 from PySide6.QtCore import Qt, QDate, Signal
+from app.api.listing import API_MAX_PAGE_SIZE
 from app.config import theme
 
 # Since/Until の「指定なし」に相当するセンチネル値
@@ -37,9 +38,10 @@ class Sidebar(QWidget):
         heading.setProperty("heading", "true")
         root.addWidget(heading)
 
-        root.addWidget(QLabel("キーワード"))
+        root.addWidget(QLabel("キーワード（OCR本文）"))
         self.keyword_edit = QLineEdit()
-        self.keyword_edit.setPlaceholderText("キーワードを入力")
+        self.keyword_edit.setPlaceholderText("OCR本文の部分一致")
+        self.keyword_edit.setToolTip("OCRで読み取った本文の部分一致で検索します（大文字・小文字を区別）。")
         root.addWidget(self.keyword_edit)
 
         root.addWidget(QLabel("ステータス"))
@@ -73,9 +75,15 @@ class Sidebar(QWidget):
         self.until_date.setDate(QDate.currentDate())
         root.addWidget(self.until_date)
 
+        root.addWidget(QLabel("並び順（アップロード日時）"))
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("新しい順", "desc")
+        self.sort_combo.addItem("古い順", "asc")
+        root.addWidget(self.sort_combo)
+
         root.addWidget(QLabel("ページサイズ"))
         self.page_size_spin = QSpinBox()
-        self.page_size_spin.setRange(1, 500)
+        self.page_size_spin.setRange(1, API_MAX_PAGE_SIZE)
         self.page_size_spin.setValue(50)
         root.addWidget(self.page_size_spin)
 
@@ -89,13 +97,18 @@ class Sidebar(QWidget):
         self.exclude_dups_chk.stateChanged.connect(self._emit_filter_changed)
         self.since_date.dateChanged.connect(self._emit_filter_changed)
         self.until_date.dateChanged.connect(self._emit_filter_changed)
+        self.sort_combo.currentIndexChanged.connect(self._emit_filter_changed)
         self.page_size_spin.valueChanged.connect(self._emit_filter_changed)
 
     def _emit_filter_changed(self, *_args) -> None:
         self.filter_changed.emit(self.get_filters())
 
     def get_filters(self) -> dict:
-        """現在のフィルタ値を辞書で返す。"""
+        """現在のフィルタ値を辞書で返す。
+
+        since / until は yyyy-MM-dd。API へ渡す際にサービス層で日本時間の
+        日の始まり／終わり（until は当日 23:59:59.999999）へ変換する。
+        """
         status_text = self.status_combo.currentText()
         quality_text = self.quality_combo.currentText()
 
@@ -108,7 +121,8 @@ class Sidebar(QWidget):
             "quality_level": None if quality_text == "すべて" else quality_text,
             "exclude_duplicates": self.exclude_dups_chk.isChecked(),
             "since": since_date.toString("yyyy-MM-dd") if since_date != _DATE_UNSET else None,
-            "until": until_date.toString("yyyy-MM-dd"),
+            "until": until_date.toString("yyyy-MM-dd") if until_date != _DATE_UNSET else None,
+            "sort": self.sort_combo.currentData() or "desc",
             "page_size": self.page_size_spin.value(),
         }
 

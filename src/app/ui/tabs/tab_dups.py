@@ -201,25 +201,19 @@ class TabDups(QWidget):
 
     def load_data(self) -> None:
         """全レシートを取得して親子マッピングを構築する。"""
-        if self._service is not None:
-            try:
-                self._all_items = self._service.fetch_list(force_refresh=True)
-            except Exception as exc:
-                self._show_message(self.set_msg_label, f"データ取得エラー: {exc}", error=True)
-                return
-        elif self._api_client is not None:
-            try:
-                self._all_items = self._api_client.list_receipts()
-            except Exception as exc:
-                self._show_message(self.set_msg_label, f"データ取得エラー: {exc}", error=True)
-                return
+        if self._service is None:
+            return
+        try:
+            # 親子関係は全ページを見ないと判定できないため全件取得する
+            self._all_items = self._service.fetch_all(force_refresh=True)
+        except Exception as exc:
+            self._show_message(self.set_msg_label, f"データ取得エラー: {exc}", error=True)
+            return
         self._build_maps()
         self._populate()
 
     def refresh(self) -> None:
         """一覧を強制再取得する。"""
-        if self._service is not None:
-            self._service.invalidate_cache()
         self.load_data()
 
     def _build_maps(self) -> None:

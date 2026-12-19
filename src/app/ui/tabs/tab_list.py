@@ -19,9 +19,7 @@ _HEADERS = ["レシートID", "アップロード日", "購入日", "合計金�
 _STATUS_COL = 6
 _DUP_COL = 7
 _ACTION_COL = 8
-_PAGE_SIZE = 50
-
-_FETCH_FILTER_KEYS = ("status", "quality_level", "keyword", "since", "until", "exclude_duplicates")
+_DEFAULT_PAGE_SIZE = 50
 
 
 class TabList(QWidget):
@@ -38,7 +36,9 @@ class TabList(QWidget):
         self._service = service
         self._api_client = api_client
         self._page = 1
-        self._all_items: list[ImageMeta] = []
+        self._page_items: list[ImageMeta] = []
+        self._total = 0
+        self._num_pages = 1
         self._filters: dict = {}
         self._tile_mode = False
         self._child_to_parent: dict[str, str] = {}
@@ -130,7 +130,7 @@ class TabList(QWidget):
         if tile_mode:
             self._stacked.setCurrentIndex(1)
             self.view_toggle_btn.setText("テキスト表示")
-            self._populate_tiles(self._current_page_items())
+            self._populate_tiles(self._page_items)
         else:
             self._stacked.setCurrentIndex(0)
             self.view_toggle_btn.setText("サムネイル表示")
@@ -142,17 +142,24 @@ class TabList(QWidget):
     def load_data(self, filters: dict | None = None, *, force_refresh: bool = False) -> None:
         """サービス層からデータを取得してテーブルを更新する。
 
-        filters にサイドバーからのフィルタ辞書を渡すと保存して次回以降も使用する。
+        filters にサイドバーからのフィルタ辞書を渡すと保存して次回以降も使用し、1ページ目へ戻る。
         """
         if filters is not None:
             self._filters = filters
+            self._page = 1
+        self._load_page(self._page, force_refresh=force_refresh)
+
+    def _load_page(self, page: int, *, force_refresh: bool = False) -> None:
+        """API から指定ページを取得する（ページング・絞り込みは API 側で行う）。"""
         if self._service is None:
             return
-        fetch_params = {k: v for k, v in self._filters.items() if k in _FETCH_FILTER_KEYS}
+        page_size = int(self._filters.get("page_size") or _DEFAULT_PAGE_SIZE)
         try:
-            self._all_items = self._service.fetch_list(
+            result = self._service.fetch_page(
+                self._filters,
+                page=page,
+                page_size=page_size,
                 force_refresh=force_refresh,
-                **fetch_params,
             )
         except requests.HTTPError as exc:
             detail = extract_api_error(exc)
@@ -161,13 +168,18 @@ class TabList(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "通信エラー", f"データの取得に失敗しました。\n{exc}")
             return
-        self._page = 1
+        if not result.items and result.total and page > result.num_pages:
+            # 件数が減って現在ページが範囲外になった場合は最終ページを取り直す
+            self._load_page(result.num_pages, force_refresh=force_refresh)
+            return
+        self._page = page
+        self._page_items = result.items
+        self._total = result.total
+        self._num_pages = result.num_pages
         self._populate()
 
     def refresh(self) -> None:
-        """一覧を強制再取得する（外部からも呼び出し可能）。"""
-        if self._service is not None:
-            self._service.invalidate_cache()
+        """現在の条件・ページを ETag 付きで再検証する（外部からも呼び出し可能）。"""
         self.load_data(force_refresh=True)
 
     def _on_refresh(self) -> None:
@@ -180,8 +192,9 @@ class TabList(QWidget):
 
     def _populate(self) -> None:
         """現在ページのデータをアクティブなビューに描画する。"""
-        self._child_to_parent, self._parent_to_children = build_dup_maps(self._all_items)
-        page_items = self._current_page_items()
+        # 親子表示は現在ページ内の関係のみ（全件の関係は Dups タブで確認する）
+        self._child_to_parent, self._parent_to_children = build_dup_maps(self._page_items)
+        page_items = self._page_items
         self._populate_table(page_items)
         if self._tile_mode:
             self._populate_tiles(page_items)
@@ -225,31 +238,19 @@ class TabList(QWidget):
         tile_h = settings.get("thumbnail_tile_height", 200)
         self.tile_view.set_items(tile_data, self._api_client, tile_w, tile_h)
 
-    def _current_page_items(self) -> list[ImageMeta]:
-        """現在のページに表示するアイテムのサブリストを返す。"""
-        start = (self._page - 1) * _PAGE_SIZE
-        if start >= len(self._all_items):
-            return []
-        end = min(start + _PAGE_SIZE, len(self._all_items))
-        return self._all_items[start:end]
-
     def _on_detail(self, item: ImageMeta) -> None:
         self.detail_requested.emit(dict(item))
 
     def _prev_page(self) -> None:
         if self._page > 1:
-            self._page -= 1
-            self._populate()
+            self._load_page(self._page - 1)
 
     def _next_page(self) -> None:
         if self._page < self._num_pages:
-            self._page += 1
-            self._populate()
+            self._load_page(self._page + 1)
 
     def _update_pager(self) -> None:
-        total = len(self._all_items)
-        self._num_pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
-        self.page_label.setText(f"ページ {self._page} / {self._num_pages}")
+        self.page_label.setText(f"ページ {self._page} / {self._num_pages}（全 {self._total} 件）")
         self.prev_btn.setEnabled(self._page > 1)
         self.next_btn.setEnabled(self._page < self._num_pages)
 

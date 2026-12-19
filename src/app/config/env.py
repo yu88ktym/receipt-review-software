@@ -1,16 +1,13 @@
-import os
-from pathlib import Path
+"""旧import互換の接続設定。新しいコードは :mod:`app.config.connection` を使う。
 
-from dotenv import load_dotenv
+GUI はクラウドの API_BASE_URL / API_KEY を読まない。
+"""
+from app.config.connection import load_connection_config
 
-# src/app/.env が存在すれば読み込む（存在しない場合はスキップ）
-_env_path = Path(__file__).resolve().parent.parent / ".env"
-if _env_path.exists():
-    load_dotenv(dotenv_path=_env_path, override=True)
+_config = load_connection_config()
 
-# API接続設定（.env が存在しない場合はデフォルト値を使用）
-API_BASE = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
-API_KEY = os.getenv("API_KEY", "local-api-key-sample")
+# ローカルAPIのベースURL（既定 http://127.0.0.1:8001）
+API_BASE = _config.base_url
 
-# USE_MOCK=true のとき MockApiClient を使用する
-USE_MOCK: bool = os.getenv("USE_MOCK", "false").lower() == "true"
+# USE_MOCK=true（または RECEIPT_LOCAL_API_MODE=mock）のとき MockApiClient を使用する
+USE_MOCK: bool = _config.use_mock

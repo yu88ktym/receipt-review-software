@@ -104,28 +104,39 @@ def mock_client() -> MockApiClient:
     return MockApiClient()
 
 
+def _total(client: MockApiClient) -> int:
+    return client.list_images().total
+
+
 def test_ingest_single_image(mock_client: MockApiClient) -> None:
     """1件の画像送信後、件数が1増える。"""
-    before = len(mock_client.list_receipts())
+    before = _total(mock_client)
     mock_client.ingest_image(b"fake-image-data", "upload-1")
-    after = len(mock_client.list_receipts())
-    assert after == before + 1
+    assert _total(mock_client) == before + 1
 
 
 def test_ingest_multiple_images(mock_client: MockApiClient) -> None:
     """複数件の画像送信後、件数が送信数分増える。"""
-    before = len(mock_client.list_receipts())
+    before = _total(mock_client)
     for i in range(3):
         mock_client.ingest_image(b"fake", f"upload-{i}")
-    after = len(mock_client.list_receipts())
-    assert after == before + 3
+    assert _total(mock_client) == before + 3
+
+
+def test_ingest_same_upload_id_is_idempotent(mock_client: MockApiClient) -> None:
+    """同じ X-Upload-Id の再送では新しい画像を作らない。"""
+    first = mock_client.ingest_image(b"fake", "upload-same")
+    before = _total(mock_client)
+    again = mock_client.ingest_image(b"fake", "upload-same")
+    assert again["image_id"] == first["image_id"]
+    assert _total(mock_client) == before
 
 
 def test_ingest_image_status(mock_client: MockApiClient) -> None:
-    """送信後のステータスは INGESTED になる。"""
+    """送信後のステータスは INGESTED になり、応答は実APIと同じ形になる。"""
     resp = mock_client.ingest_image(b"fake", "upload-x")
-    new_id = resp["image_id"]
-    img = mock_client.get_image(new_id)
+    assert set(resp) == {"image_id", "status", "quality_level", "dedup_hit", "sha256", "created_at"}
+    img = mock_client.get_image(resp["image_id"])
     assert img["status"] == "INGESTED"
 
 
@@ -291,7 +302,7 @@ def test_finalize_called_for_non_final_updated(mock_client: MockApiClient) -> No
     body = {"purchased_at": "2024-01-16", "total_amount": 1500, "store_name": "スーパーB", "payment_method": "クレジット", "journal_entry": None}
     result = mock_client.finalize_receipt("R-0002", body)
     assert result["ok"] is True
-    item = next(i for i in mock_client.list_receipts() if i["image_id"] == "R-0002")
+    item = next(i for i in mock_client.list_images().items if i["image_id"] == "R-0002")
     assert item["status"] == "FINAL_UPDATED"
     assert (item.get("final_receipt") or {}).get("journal_entry") is not None
 
@@ -307,7 +318,7 @@ def test_reprocess_ocr_updates_status_and_journal(mock_client: MockApiClient) ->
     """再OCR後、ステータスとOCR候補の仕訳が更新される。"""
     result = mock_client.reprocess_ocr("R-0004")
     assert result["status"] == "OCR_DONE"
-    item = next(i for i in mock_client.list_receipts() if i["image_id"] == "R-0004")
+    item = next(i for i in mock_client.list_images().items if i["image_id"] == "R-0004")
     assert item["quality_level"] == "NO_PROBLEM"
     assert (item.get("ocr_receipt_info") or {}).get("journal_entry") is not None
 
@@ -389,22 +400,19 @@ def test_dup_maps_no_child_for_standalone(service: ReceiptsService) -> None:
 def test_set_duplicate_creates_relationship(mock_client: MockApiClient) -> None:
     """set_duplicate 後、戻り値が正しい。"""
     result = mock_client.set_duplicate("R-0002", "R-0001")
-    assert result["image_id"] == "R-0002"
-    assert result["parent_image_id"] == "R-0001"
+    assert result == {"ok": True, "image_id": "R-0002", "parent_id": "R-0001"}
 
 
 def test_unset_duplicate_removes_relationship(mock_client: MockApiClient) -> None:
     """unset_duplicate 後の戻り値が正しい。"""
     result = mock_client.unset_duplicate("R-0004", "R-0003")
-    assert result["image_id"] == "R-0004"
-    assert result["parent_image_id"] == "R-0003"
+    assert result == {"ok": True, "image_id": "R-0004"}
 
 
 def test_reverse_parent_returns_correct_ids(mock_client: MockApiClient) -> None:
     """reverse_parent が正しい old/new parent_id を返す。"""
     result = mock_client.reverse_parent("R-0003", "R-0004")
-    assert result["old_parent_id"] == "R-0003"
-    assert result["new_parent_id"] == "R-0004"
+    assert result == {"ok": True, "new_parent_id": "R-0004", "old_parent_id": "R-0003"}
 
 
 def test_build_dup_maps_empty_list() -> None:

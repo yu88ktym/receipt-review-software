@@ -1,11 +1,28 @@
 class ApiRoutes:
-    """APIエンドポイントのURL生成を一元管理するクラス。"""
+    """GUI が利用するローカルAPIの公開契約（URL）を一元管理するクラス。
+
+    ローカルAPIはクラウド ``receipt_api`` と同じパスを中継する前提のため、
+    ``/api/...`` 配下のパスはクラウドの現行実装と一致させる。
+    ``/health`` だけはローカルAPI自身の死活確認用（クラウド側は ``/api/health``）。
+    """
 
     def __init__(self, base: str) -> None:
         self._base = base.rstrip("/")
 
+    @property
+    def base(self) -> str:
+        return self._base
+
+    def health(self) -> str:
+        """ローカルAPI自身のヘルスチェック。"""
+        return f"{self._base}/health"
+
+    def api_health(self) -> str:
+        """クラウドAPI（中継先）のヘルスチェック。"""
+        return f"{self._base}/api/health"
+
     def meta(self) -> str:
-        return f"{self._base}/meta"
+        return f"{self._base}/api/meta"
 
     def images(self) -> str:
         return f"{self._base}/api/images"
