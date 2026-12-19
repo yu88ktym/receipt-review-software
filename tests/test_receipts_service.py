@@ -2,7 +2,7 @@ import pytest
 
 from app.api.errors import ApiConnectionError
 from app.api.listing import ListPage, ListQuery
-from app.services.receipts_service import ReceiptFilters, ReceiptsService, to_api_datetime
+from app.features.receipts.service import ReceiptFilters, ReceiptsService, to_api_datetime
 from tests.mocks.mock_api_client import MockApiClient
 
 

@@ -1,7 +1,7 @@
 import pytest
 
-from app.ui.ui_utils import image_meta_to_row
-from app.models.types import ImageMeta
+from app.shared.ui.formatters import image_meta_to_row
+from app.shared.models.types import ImageMeta
 
 
 def _make_meta(**kwargs) -> ImageMeta:

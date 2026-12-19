@@ -1,117 +1,122 @@
 from __future__ import annotations
 
+import pytest
 import requests
+from PySide6.QtWidgets import QApplication
 
-from app.ui.detail_panel import _ReprocessOcrTask
+import app.features.receipts.detail_panel as detail_mod
+from app.api.errors import ApiConnectionError
+from app.api.mocks import MockApiClient
+from app.features.receipts.detail_panel import DetailPanel, reprocess_error_text
+from app.features.receipts.service import ReceiptsService
+from app.shared.ui.tasks import ImmediateTaskRunner
 
 
-class _SuccessClient:
-    def __init__(self, result: dict) -> None:
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+def _http_error(code: str, message: str) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = 409
+    response._content = ('{"detail": {"code": "%s", "message": "%s"}}' % (code, message)).encode("utf-8")
+    return requests.HTTPError("conflict", response=response)
+
+
+class _ReprocessService:
+    """DetailPanel が利用するサービスの最小ダブル。"""
+
+    def __init__(self, *, result: dict | None = None, error: Exception | None = None) -> None:
         self._result = result
-        self.fork_called = False
-
-    def fork(self) -> _ForkedSuccessClient:
-        self.fork_called = True
-        return _ForkedSuccessClient(self._result)
-
-
-class _ForkedSuccessClient:
-    def __init__(self, result: dict) -> None:
-        self._result = result
+        self._error = error
+        self.calls: list[str] = []
 
     def reprocess_ocr(self, image_id: str) -> dict:
-        return {**self._result, "image_id": image_id}
+        self.calls.append(image_id)
+        if self._error is not None:
+            raise self._error
+        return {**(self._result or {}), "image_id": image_id}
+
+    def get_image_file(self, image_id: str, variant: str = "thumb") -> bytes:
+        return b""
 
 
-class _ExceptionClient:
-    def fork(self) -> _ExceptionClient:
-        return self
-
-    def reprocess_ocr(self, image_id: str) -> dict:
-        raise RuntimeError(f"boom:{image_id}")
-
-
-class _HttpErrorClient:
-    def __init__(self) -> None:
-        self._error = requests.HTTPError("bad request")
-        self._error.response = _DummyResponse()
-
-    def fork(self) -> _HttpErrorClient:
-        return self
-
-    def reprocess_ocr(self, image_id: str) -> dict:
-        raise self._error
+@pytest.fixture
+def warnings(monkeypatch) -> list[tuple[str, str]]:
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(DetailPanel, "_warn", lambda self, title, text: shown.append((title, text)))
+    monkeypatch.setattr(detail_mod.QMessageBox, "information", lambda *args, **kwargs: None)
+    return shown
 
 
-class _DummyResponse:
-    def json(self) -> dict:
-        return {
-            "detail": {
-                "code": "ror.original_missing",
-                "message": "原本画像がありません。",
-            }
-        }
+def test_reprocess_success_updates_fields_and_requests_refresh(qapp, warnings) -> None:
+    service = _ReprocessService(result={"ok": True, "status": "OCR_DONE", "quality_level": "NO_PROBLEM", "ocr_failed": False})
+    panel = DetailPanel(service=service, runner=ImmediateTaskRunner())
+    panel.load({"image_id": "R-0001", "status": "INGESTED"})
+    refreshed: list[bool] = []
+    completed: list[str] = []
+    panel.list_refresh_needed.connect(lambda: refreshed.append(True))
+    panel.reprocess_completed.connect(completed.append)
+
+    panel._on_reprocess_ocr()
+
+    assert service.calls == ["R-0001"]
+    assert panel.fields["status"].text() == "OCR_DONE"
+    assert panel.fields["ocr_failed"].text() == "いいえ"
+    assert refreshed == [True]
+    assert completed == ["R-0001"]
+    assert warnings == []
+    assert panel.reprocess_ocr_btn.isEnabled()
 
 
-def test_reprocess_task_runs_with_forked_client() -> None:
-    client = _SuccessClient(
-        {
-            "ok": True,
-            "status": "OCR_DONE",
-            "quality_level": "NO_PROBLEM",
-            "ocr_failed": False,
-        }
-    )
-    worker = _ReprocessOcrTask(client, "R-0001")
-    succeeded: list[tuple[str, dict]] = []
-    finished: list[str] = []
+def test_reprocess_http_error_shows_mapped_message(qapp, warnings) -> None:
+    service = _ReprocessService(error=_http_error("ror.original_missing", "原本画像がありません。"))
+    panel = DetailPanel(service=service, runner=ImmediateTaskRunner())
+    panel.load({"image_id": "R-0003", "status": "INGESTED"})
 
-    worker.signals.succeeded.connect(lambda image_id, result: succeeded.append((image_id, result)))
-    worker.signals.finished.connect(lambda image_id: finished.append(image_id))
+    panel._on_reprocess_ocr()
 
-    worker.run()
-
-    assert client.fork_called is True
-    assert succeeded == [
-        (
-            "R-0001",
-            {
-                "ok": True,
-                "status": "OCR_DONE",
-                "quality_level": "NO_PROBLEM",
-                "ocr_failed": False,
-                "image_id": "R-0001",
-            },
-        )
-    ]
-    assert finished == ["R-0001"]
+    assert warnings == [("再OCRエラー", "原本画像が存在しないため再OCRできません。")]
+    assert panel.reprocess_ocr_btn.text() == "再OCR"
 
 
-def test_reprocess_task_emits_generic_error() -> None:
-    worker = _ReprocessOcrTask(_ExceptionClient(), "R-0002")
-    failed: list[tuple[str, tuple[str, str]]] = []
-    finished: list[str] = []
-
-    worker.signals.failed.connect(lambda image_id, error: failed.append((image_id, error)))
-    worker.signals.finished.connect(lambda image_id: finished.append(image_id))
-
-    worker.run()
-
-    assert failed == [("R-0002", ("exception", "boom:R-0002"))]
-    assert finished == ["R-0002"]
+def test_reprocess_error_text_variants() -> None:
+    assert reprocess_error_text(_http_error("x.unknown", "想定外")) == "再OCR処理に失敗しました。\n[x.unknown] 想定外"
+    assert reprocess_error_text(RuntimeError("boom")) == "再OCR処理に失敗しました。\nboom"
+    assert "ローカルAPIに接続できません" in reprocess_error_text(ApiConnectionError("refused"))
 
 
-def test_reprocess_task_emits_http_error_detail() -> None:
-    worker = _ReprocessOcrTask(_HttpErrorClient(), "R-0003")
-    failed: list[tuple[str, tuple[str, str, str]]] = []
+def test_reload_failure_keeps_current_values_and_shows_status(qapp) -> None:
+    class _FailingService(_ReprocessService):
+        def get_receipt(self, image_id: str, *, force_refresh: bool = False):
+            raise ApiConnectionError("refused")
 
-    worker.signals.failed.connect(lambda image_id, error: failed.append((image_id, error)))
+    panel = DetailPanel(service=_FailingService(), runner=ImmediateTaskRunner())
+    panel.load({"image_id": "R-0001", "status": "OCR_DONE"})
+    panel.show()
 
-    worker.run()
+    panel.reload()
 
-    assert failed == [
-        (
-            "R-0003",
-            ("http", "ror.original_missing", "原本画像がありません。"),
-        )
-    ]
+    assert panel.fields["status"].text() == "OCR_DONE"
+    assert "最新の情報を取得できませんでした" in panel.status_label.text()
+    assert not panel.status_label.isHidden()
+    panel.close()
+
+
+def test_trash_and_restore_go_through_service(qapp, warnings) -> None:
+    client = MockApiClient()
+    service = ReceiptsService(client)
+    image_id = client.list_images().items[0]["image_id"]
+    panel = DetailPanel(service=service, runner=ImmediateTaskRunner())
+    panel.load(client.get_image(image_id))
+
+    panel._on_move_to_trash()
+    assert client.get_image(image_id)["status"] == "DROPPED"
+    assert panel.restore_btn.isVisibleTo(panel)
+    assert not panel.trash_btn.isVisibleTo(panel)
+
+    panel._on_restore()
+    assert client.get_image(image_id)["status"] != "DROPPED"
+    assert panel.trash_btn.isVisibleTo(panel)
+    assert warnings == []

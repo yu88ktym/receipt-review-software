@@ -1,5 +1,5 @@
 """UI確認・テスト用のダミーデータ。実APIの一覧（厚いデータ）と同じ形にそろえる。"""
-from app.models.types import ApiMetaResponse, ImageMeta
+from app.shared.models.types import ApiMetaResponse, ImageMeta
 
 
 def make_journal_entry(total_amount: int | None, payment_method: str | None, *, account_name: str = "雑費") -> dict | None:

@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -16,7 +18,7 @@ import requests
 from app.api.listing import ListPage, ListQuery
 from app.api.mocks.data import DUMMY_IMAGES, DUMMY_META, make_journal_entry
 from app.api.upload_media import guess_upload_mime
-from app.models.types import (
+from app.shared.models.types import (
     ApiMetaResponse,
     DustboxResponse,
     FinalizeReceiptResponse,
@@ -46,10 +48,22 @@ def _http_error(status: int, code: str, message: str) -> requests.HTTPError:
     return requests.HTTPError(f"{status} {code}", response=resp)
 
 
+def _locked(method):
+    """GUI のワーカースレッドから同時に呼ばれても状態が壊れないようにする。"""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class MockApiClient:
     """ApiClient と同一インターフェースを持つインメモリ実装。"""
 
     def __init__(self, images: list[ImageMeta] | None = None) -> None:
+        self._lock = threading.RLock()
         source = DUMMY_IMAGES if images is None else images
         self._images: list[ImageMeta] = [copy.deepcopy(img) for img in source]
         self._meta: ApiMetaResponse = copy.deepcopy(DUMMY_META)
@@ -71,6 +85,7 @@ class MockApiClient:
     def get_health(self) -> dict:
         return {"ok": True, "service": "receipt-local-api", "mock": True}
 
+    @_locked
     def get_meta(self) -> ApiMetaResponse:
         return copy.deepcopy(self._meta)
 
@@ -78,6 +93,7 @@ class MockApiClient:
     # 一覧取得
     # ------------------------------------------------------------------
 
+    @_locked
     def list_images(self, query: ListQuery | None = None, etag: str = "") -> ListPage:
         query = query or ListQuery()
         self.list_calls.append((query, etag))
@@ -132,11 +148,13 @@ class MockApiClient:
     # 単一画像
     # ------------------------------------------------------------------
 
+    @_locked
     def get_image(self, image_id: str) -> ImageMeta:
         """単体詳細。実APIと同じく OCR結果・確定値を含まない薄いデータを返す。"""
         img = self._find(image_id)
         return copy.deepcopy({k: v for k, v in img.items() if k not in _THICK_ONLY_KEYS})
 
+    @_locked
     def get_image_file(self, image_id: str, variant: str = "thumb") -> bytes:
         self._find(image_id)
         return b""
@@ -145,6 +163,7 @@ class MockApiClient:
     # 登録・更新
     # ------------------------------------------------------------------
 
+    @_locked
     def ingest_image(
         self, image_bytes: bytes, upload_id: str, filename: str = "upload.jpg"
     ) -> IngestImageResponse:
@@ -191,23 +210,28 @@ class MockApiClient:
             "created_at": img.get("created_at", ""),
         }
 
+    @_locked
     def move_to_dustbox(self, image_id: str) -> DustboxResponse:
         self._touch(self._find(image_id), status="DROPPED")
         return {"ok": True, "image_id": image_id}
 
+    @_locked
     def restore_from_dustbox(self, image_id: str) -> DustboxResponse:
         self._touch(self._find(image_id), status="INGESTED")
         return {"ok": True, "image_id": image_id}
 
+    @_locked
     def finalize_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         img = self._find(image_id)
         img["final_receipt"] = _normalize_receipt_info(body)
         self._touch(img, status="FINAL_UPDATED")
         return {"ok": True, "image_id": image_id}
 
+    @_locked
     def revise_final_receipt(self, image_id: str, body: dict) -> FinalizeReceiptResponse:
         return self.finalize_receipt(image_id, body)
 
+    @_locked
     def reprocess_ocr(self, image_id: str) -> ReprocessOcrResponse:
         img = self._find(image_id)
         if img.get("status") == "DROPPED":
@@ -225,6 +249,7 @@ class MockApiClient:
             "ocr_failed": False,
         }
 
+    @_locked
     def set_duplicate(self, image_id: str, parent_id: str) -> SetDuplicateResponse:
         self._find(parent_id)
         img = self._find(image_id)
@@ -232,12 +257,14 @@ class MockApiClient:
         self._touch(img)
         return {"ok": True, "image_id": image_id, "parent_id": parent_id}
 
+    @_locked
     def unset_duplicate(self, image_id: str, parent_id: str) -> UnsetDuplicateResponse:
         img = self._find(image_id)
         img["duplicate_of"] = None
         self._touch(img)
         return {"ok": True, "image_id": image_id}
 
+    @_locked
     def reverse_parent(self, old_parent_id: str, new_parent_id: str) -> ReverseParentResponse:
         old_parent = self._find(old_parent_id)
         new_parent = self._find(new_parent_id)
@@ -251,6 +278,7 @@ class MockApiClient:
         self._touch(old_parent)
         return {"ok": True, "new_parent_id": new_parent_id, "old_parent_id": old_parent_id}
 
+    @_locked
     def update_manual_quality(self, image_id: str, is_receipt: bool, is_text_legible: bool) -> None:
         """実APIの 204 と同じく戻り値なし。"""
         img = self._find(image_id)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from app.models.types import ImageMeta
+from app.shared.models.types import ImageMeta
 
 API_MAX_PAGE_SIZE = 100
 API_DEFAULT_PAGE_SIZE = 20

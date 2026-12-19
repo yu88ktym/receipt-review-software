@@ -1,8 +1,8 @@
 import sys
 from PySide6.QtWidgets import QApplication
 
-from app.config import theme
-from app.ui.main_window import MainWindow
+from app.shared.config import theme
+from app.entrypoints.main_window import MainWindow
 
 
 def main() -> None:
@@ -12,6 +12,7 @@ def main() -> None:
 
     window = MainWindow()
     window.show()
+    window.start()
     sys.exit(app.exec())
 
 

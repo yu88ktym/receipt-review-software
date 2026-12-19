@@ -9,7 +9,7 @@ from app.api.errors import ApiConnectionError
 from app.api.listing import ListPage, ListQuery
 from app.api.routes import ApiRoutes
 from app.api.upload_media import guess_upload_mime
-from app.models.types import (
+from app.shared.models.types import (
     ApiMetaResponse,
     DustboxResponse,
     FinalizeReceiptResponse,
@@ -46,8 +46,8 @@ class ApiClient:
     """ローカルAPIとのHTTP通信を担うクライアント。
 
     GUI はクラウドのAPIキーを持たない。クラウドURL・キーはローカルAPI側の設定。
-    ``requests.Session`` はスレッドセーフではないため、別スレッドで使う場合は
-    :meth:`fork` で独立したセッションを持つクライアントを作る。
+    ``requests.Session`` はスレッドセーフではないため、スレッドごとに別のセッションを使う。
+    同じインスタンスをワーカースレッドから呼び出してよい。
     """
 
     def __init__(
@@ -62,8 +62,20 @@ class ApiClient:
         self._timeout = timeout
         self._long_timeout = long_timeout
         self._routes = ApiRoutes(base_url)
-        self._session = requests.Session()
+        self._local = threading.local()
+        self._sessions: list[requests.Session] = []
+        self._sessions_lock = threading.Lock()
         self._image_cache = _image_cache or _ImageCache()
+
+    @property
+    def _session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
+        return session
 
     @property
     def base_url(self) -> str:
@@ -79,7 +91,11 @@ class ApiClient:
         )
 
     def close(self) -> None:
-        self._session.close()
+        with self._sessions_lock:
+            sessions, self._sessions = self._sessions, []
+        self._local = threading.local()
+        for session in sessions:
+            session.close()
 
     # ------------------------------------------------------------------
     # 共通

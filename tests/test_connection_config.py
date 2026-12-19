@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from app.config.connection import (
+from app.shared.config.connection import (
     MODE_EXTERNAL,
     MODE_MANAGED,
     MODE_MOCK,

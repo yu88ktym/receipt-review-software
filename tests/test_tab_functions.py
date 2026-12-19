@@ -10,10 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from app.services.receipts_service import ReceiptsService
-from app.ui.ui_utils import resolve_trash_button_mode, image_meta_to_row, build_dup_maps
-from app.ui.tabs.tab_final_edit import build_journal_entry
-from app.config.settings_io import load_settings, save_settings
+from app.features.receipts.service import ReceiptsService
+from app.shared.ui.formatters import resolve_trash_button_mode, image_meta_to_row
+from app.shared.ui.dup_roles import build_dup_maps
+from app.features.finalization.journal import build_journal_entry
+from app.shared.config.settings_io import load_settings, save_settings
 from app.api.routes import ApiRoutes
 from tests.mocks.mock_api_client import MockApiClient
 from tests.mocks.mock_data import DUMMY_IMAGES
@@ -176,7 +177,7 @@ def test_trash_then_restore_button_mode(mock_client: MockApiClient) -> None:
 
 def test_save_and_load_settings(tmp_path: Path, monkeypatch) -> None:
     """save_settings / load_settings が正しく動作する。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     settings_file = tmp_path / "settings.json"
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", settings_file)
 
@@ -190,7 +191,7 @@ def test_save_and_load_settings(tmp_path: Path, monkeypatch) -> None:
 
 def test_load_settings_missing_file(tmp_path: Path, monkeypatch) -> None:
     """settings.json が存在しない場合は空の辞書を返す。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", tmp_path / "nonexistent.json")
 
     result = load_settings()
@@ -199,7 +200,7 @@ def test_load_settings_missing_file(tmp_path: Path, monkeypatch) -> None:
 
 def test_save_settings_json_content(tmp_path: Path, monkeypatch) -> None:
     """保存された JSON の内容が正しい。"""
-    import app.config.settings_io as settings_mod
+    import app.shared.config.settings_io as settings_mod
     settings_file = tmp_path / "settings.json"
     monkeypatch.setattr(settings_mod, "_SETTINGS_PATH", settings_file)
 
