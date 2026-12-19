@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -28,6 +28,14 @@ class UploadOutcome:
     image_id: str | None = None
     dedup_hit: bool = False
     error: str | None = None
+    receipt_no: int | None = None
+    history_error: str | None = None
+
+
+class UploadHistoryRecorder(Protocol):
+    def record_sending(self, upload_id: str, filename: str) -> int: ...
+
+    def record_outcome(self, outcome: UploadOutcome) -> None: ...
 
 
 def split_supported(paths: Iterable[str]) -> tuple[list[str], list[str]]:
@@ -49,6 +57,9 @@ def summarize(outcomes: list[UploadOutcome], rejected: list[str] | None = None) 
     if failed:
         lines.append("失敗詳細:")
         lines.extend(f"  - {o.filename}: {o.error}" for o in failed)
+    history_errors = [o for o in outcomes if o.history_error]
+    if history_errors:
+        lines.append(f"送信履歴の記録に失敗しました: {history_errors[0].history_error}")
     if rejected:
         lines.append("対象外の形式のため送信しなかったファイル:")
         lines.extend(f"  - {Path(p).name}" for p in rejected)
@@ -59,7 +70,7 @@ class IngestService:
     def __init__(
         self,
         client: IngestClient,
-        history=None,
+        history: UploadHistoryRecorder | None = None,
         *,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
     ) -> None:
@@ -81,8 +92,13 @@ class IngestService:
         except Exception as exc:  # noqa: BLE001 - 読み込み失敗も 1 件の失敗として扱う
             return UploadOutcome(filename=filename, upload_id=upload_id, ok=False, error=describe_api_error(exc))
 
+        receipt_no: int | None = None
+        history_error: str | None = None
         if self._history is not None:
-            self._history.record_sending(upload_id, filename)
+            try:
+                receipt_no = self._history.record_sending(upload_id, filename)
+            except Exception as exc:  # noqa: BLE001 - 履歴は補助情報なので送信は続ける
+                history_error = str(exc)
         try:
             response = self._client.ingest_image(image_bytes, upload_id, filename)
         except Exception as exc:  # noqa: BLE001
@@ -95,6 +111,10 @@ class IngestService:
                 image_id=str(response.get("image_id") or "") or None,
                 dedup_hit=bool(response.get("dedup_hit")),
             )
-        if self._history is not None:
-            self._history.record_outcome(outcome)
+        outcome = replace(outcome, receipt_no=receipt_no, history_error=history_error)
+        if self._history is not None and history_error is None:
+            try:
+                self._history.record_outcome(outcome)
+            except Exception as exc:  # noqa: BLE001
+                outcome = replace(outcome, history_error=str(exc))
         return outcome

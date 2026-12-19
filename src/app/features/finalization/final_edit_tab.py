@@ -194,8 +194,15 @@ class TabFinalEdit(QWidget):
 
     def refresh_candidates(self) -> None:
         """店名・支払方法の候補を自動補完の保存内容から読み直す。"""
-        stores = self._candidates.store_names() if self._candidates is not None else []
-        payments = self._candidates.payment_methods() if self._candidates is not None else []
+        stores: list[str] = []
+        payments: list[str] = []
+        if self._candidates is not None:
+            try:
+                stores = self._candidates.store_names()
+                payments = self._candidates.payment_methods()
+            except (OSError, ValueError):
+                # 候補ファイルが読めなくても確定値の入力は続けられるようにする
+                stores, payments = [], []
         _reset_combo(self.store_suggest, stores)
         _reset_combo(self.payment_suggest, payments)
 

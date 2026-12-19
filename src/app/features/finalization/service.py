@@ -78,7 +78,7 @@ class FinalizationService:
                     store_name=body.get("store_name"),
                     payment_method=body.get("payment_method"),
                 )
-            except OSError:
-                # 候補の保存失敗で確定済みの結果を失敗扱いにしない
+            except (OSError, ValueError):
+                # 候補の保存失敗（書き込み不可・ファイル破損）で確定済みの結果を失敗扱いにしない
                 pass
         return result

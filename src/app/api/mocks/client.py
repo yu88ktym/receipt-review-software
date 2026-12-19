@@ -68,6 +68,7 @@ class MockApiClient:
         self._images: list[ImageMeta] = [copy.deepcopy(img) for img in source]
         self._meta: ApiMetaResponse = copy.deepcopy(DUMMY_META)
         self._upload_ids: dict[str, str] = {}
+        self._manual_quality: dict[str, tuple[bool, bool]] = {}
         # テストから呼び出し履歴を確認するための記録
         self.list_calls: list[tuple[ListQuery, str]] = []
 
@@ -280,9 +281,21 @@ class MockApiClient:
 
     @_locked
     def update_manual_quality(self, image_id: str, is_receipt: bool, is_text_legible: bool) -> None:
-        """実APIの 204 と同じく戻り値なし。"""
+        """実APIの 204 と同じく戻り値なし。
+
+        実APIと同じく、各フラグは True のとき「問題あり」を表す（いずれか True → LOW）。
+        """
         img = self._find(image_id)
-        img["quality_level"] = "NO_PROBLEM" if is_receipt and is_text_legible else "LOW"
+        if img.get("status") in ("FINAL_UPDATED", "FINAL_UPDATED_CHILD"):
+            raise _http_error(400, "umq.already_finalized", "対象の Image は確定済みのため、品質情報を更新できません。")
+        flags = (bool(is_receipt), bool(is_text_legible))
+        if self._manual_quality.get(image_id) == flags:
+            raise _http_error(
+                400, "umq.invalid_update",
+                "is_receipt と is_text_legible のいずれも現在の値と同じため、更新は不要です。",
+            )
+        self._manual_quality[image_id] = flags
+        img["quality_level"] = "LOW" if any(flags) else "NO_PROBLEM"
         self._touch(img)
 
     # ------------------------------------------------------------------

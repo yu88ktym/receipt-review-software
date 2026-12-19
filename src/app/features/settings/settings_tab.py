@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QPushButton, QLabel,
     QSpinBox, QSlider, QLineEdit, QCheckBox, QGroupBox, QColorDialog,
-    QFrame, QScrollArea, QMessageBox,
+    QFrame, QScrollArea, QMessageBox, QFileDialog,
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
+from app.features.settings.migration import LegacyDataMigrator, MigrationReport, MigrationSources, default_sources
 from app.shared.config import theme
 from app.shared.config import status_colors
+from app.shared.config.paths import user_data_dir
 from app.shared.config.settings_io import load_settings, save_settings
+from app.shared.ui.tasks import TaskRunner
 
 
 class TabSettings(QWidget):
@@ -20,9 +25,18 @@ class TabSettings(QWidget):
     """
 
     settings_saved = Signal(dict)
+    data_migrated = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        migrator: LegacyDataMigrator | None = None,
+        runner: TaskRunner | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._migrator = migrator
+        self._runner = runner or TaskRunner(self)
+        self._default_sources = default_sources()
         self._accent_color = QColor(theme.COLOR_ACCENT)
         self._status_colors: dict[str, QColor] = {
             k: QColor(v) for k, v in status_colors.STATUS_COLORS.items()
@@ -55,6 +69,8 @@ class TabSettings(QWidget):
         root.addWidget(self._build_column_width_settings())
         root.addWidget(_divider())
         root.addWidget(self._build_status_color_settings())
+        root.addWidget(_divider())
+        root.addWidget(self._build_data_settings())
 
         root.addStretch()
 
@@ -66,6 +82,77 @@ class TabSettings(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
+
+    def _build_data_settings(self) -> QGroupBox:
+        group = QGroupBox("保存先・旧データの移行")
+        layout = QVBoxLayout(group)
+        layout.setSpacing(theme.MARGIN)
+
+        self.data_dir_lbl = QLabel(f"保存先: {user_data_dir()}")
+        self.data_dir_lbl.setWordWrap(True)
+        self.data_dir_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.data_dir_lbl)
+
+        layout.addWidget(QLabel(
+            "Streamlit 版の設定・自動補完・送信履歴と旧設定を取り込みます。"
+            "移行前に移行元と現在のデータを保存先の backup フォルダへ複製し、移行元は変更しません。"
+        ))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Streamlit 版のフォルダ"))
+        self.console_dir_edit = QLineEdit()
+        detected = self._default_sources.console_dir
+        if detected is not None:
+            self.console_dir_edit.setText(str(detected))
+        row.addWidget(self.console_dir_edit, stretch=1)
+        browse_btn = QPushButton("参照…")
+        browse_btn.setProperty("flat", "true")
+        browse_btn.clicked.connect(self._on_browse_console_dir)
+        row.addWidget(browse_btn)
+        layout.addLayout(row)
+
+        self.migrate_btn = QPushButton("旧データを移行")
+        self.migrate_btn.setEnabled(self._migrator is not None)
+        self.migrate_btn.clicked.connect(self.run_migration)
+        layout.addWidget(self.migrate_btn)
+
+        self.migration_result_lbl = QLabel()
+        self.migration_result_lbl.setWordWrap(True)
+        self.migration_result_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.migration_result_lbl)
+        return group
+
+    def _on_browse_console_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Streamlit 版のフォルダを選択", self.console_dir_edit.text())
+        if path:
+            self.console_dir_edit.setText(path)
+
+    def migration_sources(self) -> MigrationSources:
+        text = self.console_dir_edit.text().strip()
+        return MigrationSources(
+            legacy_settings=self._default_sources.legacy_settings,
+            console_dir=Path(text).expanduser() if text else None,
+        )
+
+    def run_migration(self) -> None:
+        if self._migrator is None:
+            return
+        sources = self.migration_sources()
+        self.migrate_btn.setEnabled(False)
+        self.migration_result_lbl.setText("移行しています…")
+        self._runner.submit(
+            lambda: self._migrator.migrate(sources),
+            on_success=self._on_migrated,
+            on_error=lambda exc: self.migration_result_lbl.setText(f"移行に失敗しました。{exc}"),
+            on_finished=lambda: self.migrate_btn.setEnabled(True),
+            label="旧データの移行",
+        )
+
+    def _on_migrated(self, report: MigrationReport) -> None:
+        self.migration_result_lbl.setText(report.summary())
+        if report.migrated_anything:
+            self._load_saved_settings()
+            self.data_migrated.emit()
+            self.settings_saved.emit(load_settings())
 
     def _build_ui_settings(self) -> QGroupBox:
         group = QGroupBox("UI設定")

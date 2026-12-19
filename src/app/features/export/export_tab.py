@@ -1,23 +1,49 @@
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QPushButton, QLabel, QHeaderView, QFileDialog,
-)
+"""CSV エクスポートタブ。作成はバックグラウンドで行い、保存は利用者が選んだ場所へ書く。"""
+from __future__ import annotations
+
+from pathlib import Path
+
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.api.errors import describe_api_error
+from app.features.export.service import CSV_HEADERS, ExportService, to_csv_bytes
 from app.shared.config import theme
+from app.shared.ui.tasks import TaskRunner
 
-_PREVIEW_HEADERS = ["レシートID", "購入日", "合計金額", "店名", "支払方法", "ステータス"]
-
-_DUMMY_ROWS = [
-    ("R-0001", "2024-01-14", "3200", "コンビニA", "現金", "FINAL_UPDATED"),
-    ("R-0005", "2024-01-18", "12000", "百貨店E", "クレジット", "FINAL_UPDATED"),
-]
+_PREVIEW_LABELS = {
+    "receipt_id": "レシートID",
+    "upload_at": "アップロード日時",
+    "purchase_date": "購入日時",
+    "total_amount": "合計金額",
+    "store_name": "店名",
+    "payment_method": "支払方法",
+    "status": "ステータス",
+}
 
 
 class TabExportCsv(QWidget):
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        export: ExportService | None = None,
+        runner: TaskRunner | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._export = export
+        self._runner = runner or TaskRunner(self)
+        self._rows: list[dict[str, str]] | None = None
+        self._seq = 0
         self._build_ui()
-        self._populate_preview()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -28,57 +54,101 @@ class TabExportCsv(QWidget):
         desc_lbl.setProperty("heading", "true")
         root.addWidget(desc_lbl)
 
-        col_desc = QLabel(
-            "出力列: レシートID / 購入日 / 合計金額 / 店名 / 支払方法 / ステータス"
-        )
+        col_desc = QLabel("出力列: " + ", ".join(CSV_HEADERS) + "（BOM付きUTF-8）")
         col_desc.setWordWrap(True)
         root.addWidget(col_desc)
 
-        create_btn = QPushButton("CSVを作成する")
-        create_btn.clicked.connect(self._on_create)
-        root.addWidget(create_btn)
+        self.create_btn = QPushButton("CSVを作成する")
+        self.create_btn.clicked.connect(self.create)
+        root.addWidget(self.create_btn)
 
-        preview_lbl = QLabel("プレビュー")
-        root.addWidget(preview_lbl)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
 
-        self.preview_table = QTableWidget(0, len(_PREVIEW_HEADERS))
-        self.preview_table.setHorizontalHeaderLabels(_PREVIEW_HEADERS)
+        root.addWidget(QLabel("プレビュー"))
+        self.preview_table = QTableWidget(0, len(CSV_HEADERS))
+        self.preview_table.setHorizontalHeaderLabels([_PREVIEW_LABELS[h] for h in CSV_HEADERS])
         self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         root.addWidget(self.preview_table)
 
-        self.download_btn = QPushButton("CSVをダウンロード")
+        self.download_btn = QPushButton("CSVを保存")
+        self.download_btn.setEnabled(False)
         self.download_btn.clicked.connect(self._on_download)
         root.addWidget(self.download_btn)
 
-    def _populate_preview(self) -> None:
+    # ------------------------------------------------------------------
+    # 作成
+    # ------------------------------------------------------------------
+
+    def create(self) -> None:
+        if self._export is None:
+            self._show_status("ローカルAPIへの接続が設定されていません。", error=True)
+            return
+        self._seq += 1
+        seq = self._seq
+        self.create_btn.setEnabled(False)
+        self._show_status("一覧を全件取得しています…")
+        self._runner.submit(
+            self._export.collect_rows,
+            on_success=lambda rows: self._on_rows(seq, rows),
+            on_error=lambda exc: self._on_failed(seq, exc),
+            on_finished=lambda: self.create_btn.setEnabled(True),
+            label="CSVの作成",
+        )
+
+    def _on_rows(self, seq: int, rows: list[dict[str, str]]) -> None:
+        if seq != self._seq:
+            return
+        self._rows = rows
+        self._populate_preview(rows)
+        self.download_btn.setEnabled(True)
+        self._show_status(f"{len(rows)} 件を出力できます。" if rows else "出力対象は 0 件です（見出し行のみのCSVになります）。")
+
+    def _on_failed(self, seq: int, exc: BaseException) -> None:
+        if seq != self._seq:
+            return
+        # 失敗時は前回の結果を出力させない（不完全なCSVを防ぐ）
+        self._rows = None
         self.preview_table.setRowCount(0)
-        for row_data in _DUMMY_ROWS:
+        self.download_btn.setEnabled(False)
+        self._show_status(f"CSVを作成できませんでした。{describe_api_error(exc)}", error=True)
+
+    def _populate_preview(self, rows: list[dict[str, str]]) -> None:
+        self.preview_table.setRowCount(0)
+        for row_data in rows:
             row = self.preview_table.rowCount()
             self.preview_table.insertRow(row)
-            for col, val in enumerate(row_data):
-                item = QTableWidgetItem(val)
+            for col, key in enumerate(CSV_HEADERS):
+                item = QTableWidgetItem(row_data.get(key, ""))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.preview_table.setItem(row, col, item)
 
-    def _on_create(self) -> None:
-        self._populate_preview()
+    # ------------------------------------------------------------------
+    # 保存
+    # ------------------------------------------------------------------
 
     def _on_download(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self, "CSVを保存", "export.csv", "CSV Files (*.csv)"
-        )
-        if not path:
+        if self._rows is None:
             return
-        headers = _PREVIEW_HEADERS
-        lines = [",".join(headers)]
-        for row in range(self.preview_table.rowCount()):
-            cols = [
-                (self.preview_table.item(row, col) or QTableWidgetItem("")).text()
-                for col in range(self.preview_table.columnCount())
-            ]
-            lines.append(",".join(cols))
-        with open(path, "w", encoding="utf-8-sig") as f:
-            f.write("\n".join(lines))
+        path, _ = QFileDialog.getSaveFileName(self, "CSVを保存", "export.csv", "CSV Files (*.csv)")
+        if path:
+            self.save_to(Path(path))
+
+    def save_to(self, path: Path) -> bool:
+        if self._rows is None:
+            return False
+        try:
+            path.write_bytes(to_csv_bytes(self._rows))
+        except OSError as exc:
+            self._show_status(f"保存できませんでした。{exc}", error=True)
+            return False
+        self._show_status(f"{len(self._rows)} 件を保存しました: {path}")
+        return True
+
+    def _show_status(self, text: str, *, error: bool = False) -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet("color: #D32F2F;" if error else "")
