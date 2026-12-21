@@ -12,16 +12,18 @@ import json
 import signal
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Self
 
 SERVICE = "receipt-local-api"
 
 
-def _handler(service: str | None, ok: bool) -> type[BaseHTTPRequestHandler]:
+def _handler(service: str | None, ok: bool, delay: float = 0.0, health: bool = True) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path == "/health":
+            if health and self.path == "/health":
+                time.sleep(delay)  # クラウドの応答を待つ誤った実装の再現用
                 body: dict = {"ok": ok}
                 if service is not None:
                     body["service"] = service
@@ -47,8 +49,10 @@ def _handler(service: str | None, ok: bool) -> type[BaseHTTPRequestHandler]:
 class HealthServer:
     """同一プロセス内で動かす ``/health`` サーバー（既存ポートの占有役）。"""
 
-    def __init__(self, port: int = 0, *, service: str | None = SERVICE, ok: bool = True) -> None:
-        self._server = ThreadingHTTPServer(("127.0.0.1", port), _handler(service, ok))
+    def __init__(
+        self, port: int = 0, *, service: str | None = SERVICE, ok: bool = True, delay: float = 0.0, health: bool = True,
+    ) -> None:
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), _handler(service, ok, delay, health))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property
@@ -72,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--not-ok", action="store_true")
     parser.add_argument("--exit-code", type=int, default=None, help="サーバーを起動せずにこのコードで終了する")
     parser.add_argument("--ignore-term", action="store_true", help="SIGTERM を無視する（強制終了の確認用）")
+    parser.add_argument("--health-delay", type=float, default=0.0, help="/health の応答をこの秒数だけ遅らせる")
+    parser.add_argument("--no-health", action="store_true", help="/health を実装していない（404 を返す）")
     args = parser.parse_args(argv)
 
     if args.exit_code is not None:
@@ -79,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         return args.exit_code
     if args.ignore_term:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), _handler(args.service, not args.not_ok))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), _handler(args.service, not args.not_ok, args.health_delay, not args.no_health))
     print(f"double: listening on {args.port}", flush=True)
     try:
         server.serve_forever()

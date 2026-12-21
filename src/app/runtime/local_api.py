@@ -3,7 +3,7 @@
 ローカルAPI本体（``src/local_api``）は利用者が実装する。GUI は次の契約だけを前提にする。
 
 - 起動: ``python -m uvicorn local_api.main:app --app-dir <src> --host 127.0.0.1 --port <port>``
-- 死活確認: ``GET /health`` → ``{"ok": true, "service": "receipt-local-api"}``
+- 死活確認: ``GET /health`` → ``{"ok": true, "service": "receipt-local-api"}``（クラウドへの接続を待たずに返す）
 - クラウドの URL・APIキーはローカルAPI側の設定。GUI は読まず、子プロセスへも追加しない。
 
 ``managed`` モードでは、指定ポートが既に使われていれば（ローカルAPIの応答であっても）接続しない。
@@ -40,6 +40,10 @@ PROBE_TIMEOUT = 1.0
 STARTUP_TIMEOUT = 20.0
 STOP_TIMEOUT = 5.0
 LOG_FILENAME = "local_api.log"
+HEALTH_TIMEOUT_HINT = "/health はクラウドへの接続を待たずにすぐ返してください（src/local_api/README.md の契約）。"
+HEALTH_MISSING_HINT = (
+    'src/local_api/README.md の契約どおり、{"ok": true, "service": "receipt-local-api"} を返す GET /health を実装してください。'
+)
 _LOG_TAIL_CHARS = 1500
 
 
@@ -69,10 +73,16 @@ class HealthStatus:
     ok: bool = False
     service: str | None = None
     detail: str = ""
+    timed_out: bool = False
+    status_code: int | None = None
 
     @property
     def is_local_api(self) -> bool:
         return self.ok and self.service == LOCAL_API_SERVICE_NAME
+
+    @property
+    def health_missing(self) -> bool:
+        return self.status_code == 404
 
 
 def probe_health(base_url: str, *, timeout: float = PROBE_TIMEOUT) -> HealthStatus:
@@ -82,7 +92,7 @@ def probe_health(base_url: str, *, timeout: float = PROBE_TIMEOUT) -> HealthStat
         try:
             response = session.get(f"{base_url}{HEALTH_PATH}", timeout=timeout)
         except requests.ReadTimeout:
-            return HealthStatus(reachable=True, detail="応答がタイムアウトしました")
+            return HealthStatus(reachable=True, detail="応答がタイムアウトしました", timed_out=True)
         except requests.RequestException as exc:
             return HealthStatus(reachable=False, detail=type(exc).__name__)
     try:
@@ -90,13 +100,16 @@ def probe_health(base_url: str, *, timeout: float = PROBE_TIMEOUT) -> HealthStat
     except ValueError:
         body = None
     if not isinstance(body, dict):
-        return HealthStatus(reachable=True, detail=f"HTTP {response.status_code}（想定外の応答）")
+        return HealthStatus(
+            reachable=True, detail=f"HTTP {response.status_code}（想定外の応答）", status_code=response.status_code,
+        )
     service = body.get("service")
     return HealthStatus(
         reachable=True,
         ok=response.ok and body.get("ok") is True,
         service=service if isinstance(service, str) else None,
         detail=f"HTTP {response.status_code} service={service!r}",
+        status_code=response.status_code,
     )
 
 
@@ -191,6 +204,16 @@ class LocalApiManager:
         status = self._probe(self.base_url)
         if status.is_local_api:
             return status
+        if status.health_missing:
+            raise LocalApiUnavailableError(
+                f"{self.base_url} に GET /health がありません（HTTP 404）。"
+                f"手動起動したローカルAPIの場合は、{HEALTH_MISSING_HINT}"
+            )
+        if status.timed_out:
+            raise LocalApiUnavailableError(
+                f"手動起動のローカルAPI（{self.base_url}）の /health が {PROBE_TIMEOUT:g} 秒以内に応答しません。"
+                f"{HEALTH_TIMEOUT_HINT}"
+            )
         if status.reachable:
             raise LocalApiUnavailableError(
                 f"{self.base_url} で応答したのはローカルAPIではありません（{status.detail}）。"
@@ -279,11 +302,18 @@ class LocalApiManager:
                 raise LocalApiStartupError(
                     f"起動したプロセスの /health がローカルAPIの識別と一致しません（{last.detail}）。"
                 )
+            if last.health_missing:
+                # 起動済みのアプリが 404 を返している。待っても変わらないのですぐ止める
+                self._discard(process)
+                raise LocalApiNotImplementedError(
+                    f"起動したローカルAPIに GET /health がありません（HTTP 404）。{HEALTH_MISSING_HINT}"
+                )
             if self._clock() >= deadline:
                 self._discard(process)
+                hint = HEALTH_TIMEOUT_HINT if last.timed_out else ""
                 raise LocalApiStartupError(
                     f"ローカルAPIが {self._startup_timeout:g} 秒以内に /health へ応答しませんでした"
-                    f"（最後の結果: {last.detail}）。{self._log_hint()}"
+                    f"（最後の結果: {last.detail}）。{hint}{self._log_hint()}"
                 )
             self._sleep(self._poll_interval)
 

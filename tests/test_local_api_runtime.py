@@ -178,6 +178,24 @@ def test_unhealthy_child_is_stopped(tmp_path: Path, popen, args: tuple[str, ...]
     assert not manager.owns_running_process
 
 
+def test_child_without_health_route_is_reported_as_not_implemented_without_waiting(tmp_path: Path, popen) -> None:
+    manager = _manager(_free_port(), tmp_path, "--no-health", popen=popen, startup_timeout=30.0)
+    started = time.monotonic()
+    with pytest.raises(LocalApiNotImplementedError, match="GET /health がありません"):
+        manager.ensure_running()
+    assert time.monotonic() - started < 10
+    assert popen.processes[0].poll() is not None
+    assert not manager.owns_running_process
+
+
+def test_health_that_waits_for_cloud_is_stopped_with_hint(tmp_path: Path, popen) -> None:
+    manager = _manager(_free_port(), tmp_path, "--health-delay", "30", popen=popen, startup_timeout=3.0)
+    with pytest.raises(LocalApiStartupError, match="/health はクラウドへの接続を待たずにすぐ返してください"):
+        manager.ensure_running()
+    assert popen.processes[0].poll() is not None
+    assert not manager.owns_running_process
+
+
 @pytest.mark.skipif(os.name != "posix", reason="SIGTERM を無視するダブルは POSIX のみ")
 def test_stop_kills_child_that_ignores_terminate(tmp_path: Path, popen) -> None:
     manager = _manager(_free_port(), tmp_path, "--ignore-term", popen=popen)
@@ -225,6 +243,16 @@ def test_external_connects_only_to_matching_service_and_never_stops_it(tmp_path:
     with HealthServer(service="other") as other:
         manager = _manager(other.port, tmp_path, mode=MODE_EXTERNAL, popen=_never_spawn)
         with pytest.raises(LocalApiUnavailableError, match="ローカルAPIではありません"):
+            manager.ensure_running()
+
+    with HealthServer(health=False) as without_health:
+        manager = _manager(without_health.port, tmp_path, mode=MODE_EXTERNAL, popen=_never_spawn)
+        with pytest.raises(LocalApiUnavailableError, match="GET /health がありません"):
+            manager.ensure_running()
+
+    with HealthServer(delay=3) as slow:
+        manager = _manager(slow.port, tmp_path, mode=MODE_EXTERNAL, popen=_never_spawn)
+        with pytest.raises(LocalApiUnavailableError, match="応答しません。/health はクラウドへの接続を待たず"):
             manager.ensure_running()
 
     manager = _manager(_free_port(), tmp_path, mode=MODE_EXTERNAL, popen=_never_spawn)

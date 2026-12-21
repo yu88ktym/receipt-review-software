@@ -6,6 +6,12 @@ GUI（`src/app`）と クラウドの `receipt_api` の間に置く、利用者�
 
 ## GUI が前提にしている契約
 
+次の3点は利用者と合意済みです（2026-12-21）。変更する場合は GUI 側とテストも合わせて変更します。
+
+- `GET /health` は `{"ok": true, "service": "receipt-local-api"}` を返す。クラウドへの接続を待たず、ローカルAPI自身が起動していることを示す。
+- クラウドの接続設定 `RECEIPT_UPSTREAM_URL` / `RECEIPT_UPSTREAM_API_KEY` はローカルAPI側で読む。GUI はキーを持たない。
+- 既定ポートは `8001`。自習で手動起動する場合は、GUI を `RECEIPT_LOCAL_API_MODE=external` にするか、GUI を終了してから起動する。
+
 ### 起動（GUI の `managed` モード）
 
 GUI は起動時に次のコマンドで子プロセスとして起動し、終了時に停止します（`src/app/runtime/local_api.py`）。
@@ -19,6 +25,28 @@ python -m uvicorn local_api.main:app --app-dir src --host 127.0.0.1 --port <ポ�
 - 指定ポートが既に使われている場合、GUI は起動も接続もしません（別のローカルAPIの応答であっても）。
   手動で起動したAPIを使う場合は `RECEIPT_LOCAL_API_MODE=external` を設定します。
 - GUI が停止するのは自分で起動した子プロセスだけです。
+- 子プロセスは GUI の環境変数を引き継ぎます（`RECEIPT_UPSTREAM_URL` などもそのまま渡ります）。
+
+### 自習で手動起動する場合
+
+GUI の自動起動と同じ `8001` を使うため、先に GUI を終了するか、GUI 側を `external` にしてから起動します。
+GUI と同じ import パス（`local_api.main:app`）で起動すると、`local_api` 内の相対 import がどちらでも同じように動きます。
+
+```bash
+# 自動リロード付き（fastapi dev には --app-dir が無いため PYTHONPATH で指定）
+PYTHONPATH=src uv run fastapi dev --entrypoint local_api.main:app --host 127.0.0.1 --port 8001
+
+# または uvicorn
+uv run uvicorn local_api.main:app --app-dir src --host 127.0.0.1 --port 8001 --reload --reload-dir src/local_api
+```
+
+GUI をこの手動起動のAPIへつなぐ場合:
+
+```bash
+RECEIPT_LOCAL_API_MODE=external PYTHONPATH=src uv run python src/app/main.py
+```
+
+別のポートで起動した場合は、GUI 側にも `RECEIPT_LOCAL_PORT=<ポート>` を指定します（`fastapi dev` の既定は `8000`）。
 
 ### 死活確認
 
@@ -28,7 +56,10 @@ python -m uvicorn local_api.main:app --app-dir src --host 127.0.0.1 --port <ポ�
 {"ok": true, "service": "receipt-local-api"}
 ```
 
-クラウドへの問い合わせを待たずにすぐ返すことを想定しています（クラウド側の確認は `GET /api/health` の中継）。
+クラウドへの接続を待たずにすぐ返してください。ローカルAPI自身が起動していることだけを示します（クラウド側の確認は `GET /api/health` の中継）。
+GUI は1回の確認を1秒で打ち切ります。`/health` がクラウドを待つと、クラウドが遅い・止まっているときに GUI が起動できず、
+「/health はクラウドへの接続を待たずにすぐ返してください」というエラーになります。
+`/health` が無い（`404`）場合は、待たずに「GET /health がありません」という未実装のエラーになります。
 
 ### 中継する API（`/api/...`）
 
@@ -53,8 +84,17 @@ python -m uvicorn local_api.main:app --app-dir src --host 127.0.0.1 --port <ポ�
 
 ### クラウドの URL・APIキー
 
-ローカルAPI側の設定です（案: `RECEIPT_UPSTREAM_URL` / `RECEIPT_UPSTREAM_API_KEY`）。
-クラウドは `X-API-Key` ヘッダーで認証します。GUI はキーを持たず、子プロセスの環境にも追加しません。
+ローカルAPI側の設定です。
+
+| 環境変数 | 内容 |
+| --- | --- |
+| `RECEIPT_UPSTREAM_URL` | クラウド `receipt_api` のオリジン（例: `https://example.com`）。末尾に `/api` は付けず、中継時に `/api/...` のパスをそのまま付けます。 |
+| `RECEIPT_UPSTREAM_API_KEY` | クラウドの APIキー。クラウドへの要求に `X-API-Key` ヘッダーで付けます。 |
+
+- GUI はキーを持たず、子プロセスの環境にも追加しません。`src/app/.env` の `API_BASE_URL` / `API_KEY` は GUI では使わないため、
+  ローカルAPI側の設定（環境変数、またはローカルAPI用の `.env`）へ移してください。`.env` は `.gitignore` 済みです。
+- 手動起動と GUI の自動起動（作業ディレクトリは `src`）のどちらでも読めるよう、`.env` を使う場合は
+  作業ディレクトリではなく `main.py` の場所を基準にパスを決めると確実です。
 
 ### パッケージの境界
 
@@ -67,4 +107,12 @@ python -m uvicorn local_api.main:app --app-dir src --host 127.0.0.1 --port <ポ�
 
 - `tests/test_local_api_runtime.py`: GUI 側の起動・停止・ポート競合を、テスト用ダブル（`tests/doubles/`）で確認します。
 - `tests/test_local_api_chain.py`: GUI → ローカルAPI → クラウド（テスト用ダブル）の通信テスト。
-  `src/local_api/main.py` が無い間は「未実装」としてスキップされ、実装すると自動で実行されます。
+  GUI と同じ方法でローカルAPIを子プロセス起動し、`RECEIPT_UPSTREAM_URL` / `RECEIPT_UPSTREAM_API_KEY` にテスト用ダブルを指定します。
+  - `src/local_api/main.py` が無い間、または `GET /health` が無い（`404`）間は、全体が「未実装」としてスキップされます。
+  - `/health` があれば、契約（識別・クラウドを待たないこと）を常に確認し、違っていれば失敗します。
+  - 中継のテストは、`/openapi.json` に必要なルート（例: `GET /api/images`）が無い間はルート名付きでスキップされ、
+    実装すると自動で実行されます。どのルートが足りないかは次で確認できます。
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest -q -rs tests/test_local_api_chain.py
+```
